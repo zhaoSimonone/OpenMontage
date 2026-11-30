@@ -47,7 +47,8 @@ LUMA_OFFSET = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
 LAY, QA, OUT = f"{ROOT}/layers", f"{ROOT}/qa", f"{ROOT}/out"
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(QA, exist_ok=True)
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
+FFMPEG = os.environ.get("OM_FFMPEG", "/opt/homebrew/bin/ffmpeg")
+FFPROBE = os.environ.get("OM_FFPROBE", "/opt/homebrew/bin/ffprobe")
 
 geom = json.load(open(f"{LAY}/overlay_geom.json"))
 dm = json.load(open(f"{LAY}/digit_meta.json"))
@@ -66,7 +67,7 @@ if PLATES is None:
 # ---- helpers ------------------------------------------------------------
 def probe_fps(path):
     out = subprocess.run(
-        ["/opt/homebrew/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+        [FFPROBE, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", path],
         capture_output=True, text=True).stdout.strip()
     num, den = out.split("/")
@@ -76,7 +77,7 @@ def probe_fps(path):
 def probe_size(path):
     """Real decoded raster of `path` -- never assume the reel's size."""
     out = subprocess.run(
-        ["/opt/homebrew/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+        [FFPROBE, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
         capture_output=True, text=True).stdout.strip()
     w, h = out.split(",")[:2]
@@ -627,6 +628,21 @@ def encode(path, with_overlay):
     if rc != 0:
         print(err[-3000:])
         raise SystemExit(f"ffmpeg failed rc={rc}")
+    # A/V start offset (OM_VIDEO_START_OFFSET): some reels have a video stream
+    # that starts later than their audio (measured here: video 0.100s, audio
+    # 0.000s).  A rawvideo pipe always starts at t=0 and -itsoffset is ignored
+    # by that demuxer, so restore the original relationship with a lossless
+    # STREAM-COPY remux: video is shifted, audio is re-copied verbatim from the
+    # reel.  No second video encode.
+    off = os.environ.get("OM_VIDEO_START_OFFSET", "0")
+    if float(off) != 0.0:
+        tmp = path + ".tsoffset.mp4"
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-itsoffset", off,
+                        "-i", path, "-i", REEL,
+                        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                        "-copyts", "-avoid_negative_ts", "disabled",
+                        "-movflags", "+faststart", tmp], check=True)
+        os.replace(tmp, path)
     print("  ok", path)
 
 

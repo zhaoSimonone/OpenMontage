@@ -58,6 +58,7 @@ import numpy as np
 
 REEL, ROOT, C = sys.argv[1], sys.argv[2], int(sys.argv[3])
 SPEC = json.load(open(sys.argv[4]))
+FFPROBE = os.environ.get("OM_FFPROBE", "/opt/homebrew/bin/ffprobe")
 LAY, QA = f"{ROOT}/layers", f"{ROOT}/qa"
 os.makedirs(f"{LAY}/digit", exist_ok=True)
 os.makedirs(QA, exist_ok=True)
@@ -256,7 +257,7 @@ ANIM = []            # per-frame animated layers -> layers/anim_meta.json
 # A 60 fps reel encoded at 30 fps halves the duration and desynchronises the
 # whole timeline.
 _r = subprocess.run(
-    ["/opt/homebrew/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+    [FFPROBE, "-v", "error", "-select_streams", "v:0",
      "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", REEL],
     capture_output=True, text=True).stdout.strip()
 _num, _den = _r.split("/")

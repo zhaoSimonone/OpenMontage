@@ -30,7 +30,8 @@ import numpy as np
 V1, REEL, FINAL, PLAIN, ROOT = sys.argv[1:6]
 LAY, QA, OUT = f"{ROOT}/layers", f"{ROOT}/qa", f"{ROOT}/out"
 os.makedirs(QA, exist_ok=True)
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
+FFMPEG = os.environ.get("OM_FFMPEG", "/opt/homebrew/bin/ffmpeg")
+FFPROBE = os.environ.get("OM_FFPROBE", "/opt/homebrew/bin/ffprobe")
 
 geom = json.load(open(f"{LAY}/overlay_geom.json"))
 dm = json.load(open(f"{LAY}/digit_meta.json"))
@@ -56,7 +57,7 @@ def read_all(path):
 
 def probe(path):
     out = subprocess.run(
-        ["/opt/homebrew/bin/ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+        [FFPROBE, "-v", "error", "-select_streams", "v:0", "-count_frames",
          "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_read_frames,"
                           "pix_fmt,color_range,color_space",
          "-show_entries", "format=duration", "-of", "json", path],

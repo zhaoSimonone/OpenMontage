@@ -34,7 +34,8 @@ CRF = sys.argv[4] if len(sys.argv) > 4 else "16"
 LAY, QA, OUT = f"{ROOT}/layers", f"{ROOT}/qa", f"{ROOT}/out"
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(QA, exist_ok=True)
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
+FFMPEG = os.environ.get("OM_FFMPEG", "/opt/homebrew/bin/ffmpeg")
+FFPROBE = os.environ.get("OM_FFPROBE", "/opt/homebrew/bin/ffprobe")
 
 geom = json.load(open(f"{LAY}/overlay_geom.json"))
 dm = json.load(open(f"{LAY}/digit_meta.json"))
@@ -63,7 +64,7 @@ print(f"plates: {[(p[2], p[3], p[4]) for p in plates]}")
 
 def probe_fps(path):
     out = subprocess.run(
-        ["/opt/homebrew/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+        [FFPROBE, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", path],
         capture_output=True, text=True).stdout.strip()
     num, den = out.split("/")
