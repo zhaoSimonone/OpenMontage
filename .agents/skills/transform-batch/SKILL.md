@@ -1,0 +1,289 @@
+---
+name: transform-batch
+description: |
+  变装视频批量剪辑流水线：把一个「成片」目录里的多个任务一次性扫描、分析、集中确认、批量渲染、
+  串接 palmier-pro 遮挡，并出验收卡。覆盖四类任务：1 生成变装前+原片变装后拼接；2 生成前后两段拼接；
+  3 生成整条底板+原片音轨/贴图还原；4 只取生成素材的一部分再执行 1/2/3（取用区间按原片卡点自动给候选）。
+  Load this skill when the user says 批量 / 流水线 / 队列 / 一批视频 / 成片目录 / 提效 / 一次跑完，
+  or gives a directory of 变装 jobs to process. Do NOT use for 单个任务的精细剪辑（直接用
+  transform-splice-cover / transform-split / video-sticker-restore），也不用于生成类任务。
+---
+
+# 变装批量流水线（transform-batch）
+
+核心思路：**机械段全自动，判断段由 agent 一次做完，人只做批准**。
+扫描/探测/切点候选/区间候选/黑条候选/音频指纹/合成/换声/遮挡/验收全部脚本化；
+「切点确认、贴图盘点、冲突取舍」由 agent 看 QA 图后写成**剪辑计划**，每条判断留依据；
+人在页面上只回答计划里真正定不了的问题（每题 2–4 个具体选项 + 推荐项），然后点「批准执行」。
+**不要让人去填「类型 / 变体 / 切点 / 区间 / 有无贴图」这些原始字段**——那是 agent 的活。
+
+## 硬规则（高于效率）
+
+1. **角色与任务类型只是建议值**。渲染的唯一闸门是 `spec.approved === true`（`batch_render.py`）；
+   `spec` 只能由「计划 + 页面批准」产生（`batch_plan.py` → 页面批准 → `apply_decisions`）。
+   agent 不得绕过页面直接把 `approved` 写成 `true`。
+2. **禁止静默取舍**。素材不够长、场景不一致、穿插剪辑、身份可能泄漏、贴图装不下——写进计划的
+   `open_questions`（给选项 + 推荐）或 `risks`，不要自己替用户选。
+3. **纯剪辑**：不生成、不重绘、不补帧、不变速。帧率差只用帧复制重采样
+   （输出帧 k ← 源帧 `start + floor(k × fps_src / fps_out)`）。
+4. **帧边界只用解码帧号**：禁止 `-ss` 猜切点、禁止 `-t` 当帧边界、禁止 `-c copy` 切视频。
+5. **音轨以基准视频为准**：`-c:a copy`，禁止 `-shortest`，禁止用画面时长截音轨；验收比对解码后 MD5。
+6. **成片只编码一次**；合成源必须是源文件直解的 rawvideo / 无损 PNG，禁止用分析 JPG 组装成片。
+7. **绝不自动重命名文件夹**。`done-` 只在 `_batch/review.md` 里列候选，等你确认。
+8. **不覆盖任何已有文件**；产物默认落在 `_batch/<job>/out/`，交付到素材文件夹需显式 `deliver_to_source`。
+
+## 环境
+
+```bash
+export PATH="/Users/macbook/.cache/ffmpeg-bin/darwin_arm64:$PATH"   # ffmpeg/ffprobe 7.0，系统 PATH 没有
+VPY=/Users/macbook/Desktop/dev/code/palmier-pro/.venv-lama/bin/python  # numpy/scipy/opencv/PIL 齐备
+S=/Users/macbook/Desktop/dev/code/OpenMontage/.agents/skills/transform-batch/scripts
+ROOT="/Users/macbook/Desktop/AIGC/1205视频/成片"     # 换成用户的成片目录
+```
+
+所有脚本都用 `$VPY` 跑（系统 `python3` 缺 scipy）。状态与产物全部写在 `$ROOT/_batch/`，
+素材目录本身不被改动（除非 spec 明确要求交付）。
+
+## 模型分工（省费率）
+
+判断与执行分开跑，执行交给低费率模型：
+
+| 阶段 | 模型 | 为什么 |
+|---|---|---|
+| plan（看 QA 图、切点、贴图盘点、冲突取舍） | `minimax/MiniMax-M4` | 需要看图 + 多种约束同时成立，判错代价高 |
+| approve（回答问题、批准/驳回） | 人 | — |
+| render / censor（跑 `batch_render.py`、看日志、续跑） | `minimax/MiniMax-M3.1-Flash` | 纯脚本调度 + 日志判读，机械 |
+| review（看验收卡、判定身份泄漏/贴图稳定性） | `minimax/MiniMax-M4` | 质检要看图，误判会放行坏片 |
+
+执行阶段用子代理派发（`task` + `model: "minimax/MiniMax-M3.1-Flash"`），任务说明里写清：
+只跑 `batch_render.py`、不改 job.json、不重命名文件夹、把失败任务的日志原文带回。
+**子代理不得自己改计划或批准**——发现计划有问题就停下报告，由 M4 改计划后重跑。
+
+## 六段流程
+
+### 1. scan —— 建队列
+
+```bash
+$VPY $S/batch_scan.py --root "$ROOT"
+```
+
+* 每个子文件夹 → `_batch/<slug>/job.json`；汇总表 `_batch/queue.md` / `queue.json`。
+* 角色指纹：**原片 = ≥29.5fps（常见 30/60/29.75）+ 44.1kHz 音轨；生成素材 = 24fps + 32kHz 或无音轨**。
+  24fps+44.1kHz 判为 `derived`（可能已换过原声）；产物（`对比*` / `*_with_audio*` / `*_贴图版*` /
+  `*_放大*%` / `*圣光*` / 1080×960）直接排除，不参与判定。
+* 任务类型：1 条生成素材 → 按时长比给类型 1 或 3 的建议；2 条 → 类型 2；原片 ≠1 条 → 待定。
+* 跳过 `done-` 前缀（`--include-done` 可扫）与 `_`/`.` 开头目录；`--force` 覆盖已有 job.json。
+* `--include-done` 时，如果某个 `done-` 目录只是已有任务改名而来（目录名包含已有任务的 `folder_name`），
+  **不会**重复建任务。素材文件夹已不存在的任务会被标 `folder_missing`，渲染一律拒绝。
+
+### 1b. skip —— 把任务移出队列（人工决定，留痕可撤销）
+
+```bash
+$VPY $S/batch_skip.py --root "$ROOT" --job <slug> --reason "已在其他会话剪完"
+$VPY $S/batch_skip.py --root "$ROOT" --list
+$VPY $S/batch_skip.py --root "$ROOT" --job <slug> --undo
+```
+
+* 跳过的任务不参与 analyze / plan / render / review，页面显示「已跳过」且不能批准，
+  `queue.md` / `plan.md` / `approve.md` 单独列出（**不做静默删除**）。
+* 跳过必须写 `--reason`；会同时把 `spec.approved` 归零，避免以后 `--undo` 时突然可渲染。
+* 计划文件请移到 `_batch/plans/_skipped/`（`batch_plan.py` 只读 `plans/*.json`，不会合并跳过任务的计划）。
+* 典型场景：任务已在别处剪完、素材目录被改名或移走。
+
+### 2. analyze —— 全量分析（无副作用，可并行）
+
+```bash
+$VPY $S/batch_analyze.py --root "$ROOT"          # 只跑 status=scanned 的
+$VPY $S/batch_analyze.py --root "$ROOT" --force  # 全量重跑
+```
+
+每个任务产出 `_batch/<slug>/analysis`（写进 job.json）+ `qa/`：
+
+| 产物 | 内容 | 怎么用 |
+|---|---|---|
+| `cut_candidates` | 原片躯干 ROI 相邻帧差 top-3（≥12 帧间隔），含 `stable_after_4`、白闪帧 | **候选**。必须看 `qa/orig_cand*_f*.jpg` 逐帧确认 C |
+| `strong_peaks` | 所有 ≥0.5×峰值的强跳变 | >1 个说明可能是穿插剪辑（前后往返），必须先列全部分段 |
+| `clip_ranges` | 每个生成素材在 front/back/full 变体下的取用区间候选（head / tail / cut_aligned）+ 缺帧冲突 | 类型 4 的区间来源；`shortfall_src_frames` = 硬冲突 |
+| `black_bar` | 生成素材下半幅近黑实心横带的帧范围与 bbox | 候选，自然黑衣/夜景会误报，需目视 |
+| `scene_consistency` | 原片前段 vs 生成素材上沿两角平均色差（0-255） | >20 提示可能不同场景/机位 |
+| `audio` | 原片切点处低频鼓点、两条音轨 5 段频谱互相关 | 角色交叉验证；相关 >0.7 说明指纹失效 |
+| `qa/*_dense.jpg` | 全片密集缩略（带帧号） | 烧录层盘点用 |
+| `qa/*_full_f*.png` | 首/中/末原生分辨率帧 | 贴图与文字的 1:1 目视 |
+
+### 3. plan —— agent 出剪辑计划（判断段，M4）
+
+```bash
+$VPY $S/batch_plan.py --root "$ROOT" --check   # 只校验
+$VPY $S/batch_plan.py --root "$ROOT"           # 校验 + 合并进 job.json + 写 _batch/plan.md
+```
+
+agent 逐个任务看 `qa/` 图后写 `_batch/plans/<slug>.json`，再跑 `batch_plan.py` 合并。
+**这一步必须由 agent 看图做，不要写自动判定脚本**：
+
+* 切点 C 的最终确认（看 `orig_cand*.jpg`，规则：C = 第一个已呈现变装后造型、且后续 ≥4 帧保持的帧；
+  白闪/运动模糊是 TRANSITION，不算 PRE 也不算 POST）。
+* 烧录层盘点：有几层、各层类型与时间窗、ROI 坐标。**不要写自动贴图检测**——历史实测会把生成素材
+  误判成「有 5 个烧录层」；用 `qa/*_dense.jpg` + `*_full_*.png` 目视盘点。
+* 身份泄漏判断（后段变体要按「第一个能辨认原身份的帧」定 C，而不是服装突变帧）。
+* 取用区间在 head / tail 之间的取舍：按动作节奏对齐（把原片关键动作的输出帧号算出来比）。
+* 冲突取舍：素材不够、场景不一致、贴图装不下 → 进 `open_questions`。
+
+plan 文件结构（`batch_plan.py` 会校验，缺字段或自相矛盾直接拒绝合并）：
+
+```json
+{
+  "headline": "一句话人话结论",
+  "task_type": 1, "variant": "front", "recipe": "splice_plain",
+  "base": "/abs/原片.mp4", "cut_frame": 115, "cut_frame_source": "agent",
+  "front": {"source": "/abs/生成素材.mp4", "start": 15},
+  "back":  {"source": "/abs/原片.mp4",   "start": 115},
+  "steps_human": ["人话步骤 1", "人话步骤 2"],
+  "decisions": [{"topic": "切点 C", "call": "C=115", "evidence": "qa/orig_cand1_f115.jpg：…", "confidence": "高"}],
+  "open_questions": [{"id": "overlay", "question": "…", "options": ["A", "B"], "default": "A", "why": "…"}],
+  "risks": ["…"],
+  "steps": [], "censor": [],
+  "authored_by": "minimax/MiniMax-M4"
+}
+```
+
+* `open_questions` 只放**真正定不了**的，每题 2–4 个具体选项 + `default`（推荐项）。
+  同类问题在全目录重复出现时，改写 `_batch/policy.json` 的全局策略，不要每个任务问一遍；
+  plan 偏离全局策略必须写进 `deviations`，否则校验失败。
+* `decisions[].evidence` 必须指到具体 QA 图或 analysis 字段，让人能复核。
+* `authored_by` 记写计划的模型，用于审计与计费归因。
+
+### 4. approve —— 你只做批准
+
+```bash
+$VPY $S/batch_board.py --root "$ROOT" --serve --port 8765   # 审批台（推荐）
+$VPY $S/batch_report.py --root "$ROOT"                      # Markdown 总表 _batch/approve.md
+```
+
+**审批台**（`http://127.0.0.1:8765/board.html`）每个任务一张「剪辑计划」卡：人话步骤 + 每条判断的
+依据 + 风险；下面只有「需你回答」（有 `open_questions` 时）和「批准执行 / 驳回」。
+原始字段（类型 / 变体 / 切点 / 区间 / 贴图）收在底部「高级」折叠区，想覆盖 agent 的判断时才展开。
+判定存在浏览器 localStorage，点「写回 job.json」落盘；不带 `--serve` 时只能「导出判定 JSON」。
+
+写回规则（`apply_decisions`）：
+* 批准 = 把 `plan` 转成 `spec` 并置 `approved: true`；`plan` 不存在、或还有没答的
+  `open_questions` → **拒绝批准**，只在 `needs_confirm` 记一条。
+* 高级字段算「覆盖」，记进 `plan_overrides` 并重建 `spec`，但**保留** plan 的 `steps` / `censor`
+  （贴图链与遮挡参数不会被清空）。
+* 驳回会把备注写进 `needs_confirm`，等 agent 改计划。
+
+### 5. render —— 批量执行（幂等、可续跑）
+
+```bash
+$VPY $S/batch_render.py --root "$ROOT" --dry-run   # 先看命令
+$VPY $S/batch_render.py --root "$ROOT"             # 执行已批准的
+$VPY $S/batch_render.py --root "$ROOT" --job <slug> --force
+```
+
+每步写 `logs/<step>.log`，`job.steps[]` 记录命令/状态/产物；已完成且产物存在的步骤自动跳过。
+
+### 6. review —— 验收卡 + done- 候选
+
+```bash
+$VPY $S/batch_review.py --root "$ROOT"
+```
+
+检查：解码无错误、帧数/FPS/分辨率/start_time 与基准一致、拼接类音轨解码 MD5 与基准一致、
+换声类音轨存在且非静音；出 `qa/review_card.jpg`（首帧 / C-1 / C / C+1 / 中段 / 末帧）。
+汇总 `_batch/review.md`，含 **done- 改名候选（只列不改）**。
+身份泄漏帧数、黑条残余、贴图稳定性**不在本脚本判定**，要看验收卡与专项 verify 脚本输出。
+
+## spec 契约（写进 job.json 的 `spec`）
+
+```json
+{
+  "approved": true,
+  "task_type": 1,
+  "variant": "front",
+  "recipe": "splice_plain",
+  "base": "/abs/原片.mp4",
+  "cut_frame": 110,
+  "front": {"source": "/abs/生成变装前.mp4", "start": 0},
+  "back":  {"source": "/abs/原片.mp4",       "start": 110},
+  "crf": 16, "preset": "slow",
+  "output_name": "final.mp4",
+  "steps": [],
+  "censor": [],
+  "deliver_to_source": null
+}
+```
+
+* `recipe: "splice_plain"` —— 无贴图拼接（类型 1/2）。`front` 覆盖输出帧 `0..C-1`，
+  `back` 覆盖 `C..N-1`；`start` 是源起始帧（帧号，不是秒）。前段变体 `back` 用原片 `start=C`；
+  后段变体 `front` 用原片 `start=0`、`back` 用生成素材；双生成素材（类型 2）两条都是生成素材。
+* `steps` —— 需要人工测量参数的链（贴图链、贴图还原链）写成显式命令：
+  ```json
+  {"id": "overlay_extract", "cmd": ["$VPY", ".../extract_overlay_layers_v2.py", "<reel>", "<rootdir>", "110", "spec.json"],
+   "outputs": ["layers/overlay_geom.json"]}
+  ```
+  有烧录贴图时走 `extract_overlay_layers_v2.py → compose_splice_yuv.py → verify_splice.py`；
+  类型 3 走 `extract_sticker_sprite.py（mask → LaMa 板 → extract）→ build_audio_swap.py → build_final.sh → verify_restore.py`。
+  参数与坑见各自 SKILL.md，本 skill 不重复。
+* `censor` —— palmier-pro 遮挡，按顺序串接，上一步产物是下一步输入：
+  ```json
+  {"skill": "video-holy-light-censor", "suffix": "圣光",
+   "args": {"start": 8.333, "end": 12.167, "seed": ["420,1570"], "band": "500,700",
+            "sticker_style": true, "sticker_look": "korean"}}
+  {"skill": "video-exact-sticker-cover", "args": {"rect": ["306,1288,468,622"], "start": 0, "end": 3.2}}
+  {"skill": "video-overlay-censor", "args": {"overlay": "/abs/a.gif", "start": 1.0, "end": 4.0,
+                                             "width": 350, "height": 194, "x": 540, "y": 960,
+                                             "remove_edge_white": true}}
+  {"skill": "video-local-lama-inpaint", "args": {"mask": ["/abs/mask.png"], "crf": "12"}}
+  ```
+  遮挡参数（区域、种子点、时间窗、样式）必须由人确认；脚本只负责执行与留痕。
+* `deliver_to_source` —— **默认就是该任务的素材文件夹**（`job.folder`），成片文件名默认
+  `<原片名>_剪辑成片.mp4`，对比视频默认 `对比_原视频_vs_成片_剪辑成片.mp4`（沿用素材目录既有前缀约定）。
+  plan 里可用 `deliver_tag` / `deliver_name` / `compare_deliver_name` 覆盖；同名已存在则不覆盖并告警。
+
+## 输出命名
+
+`_batch/<slug>/out/` 内：`<output_name>`（成片）、`<name>.report.json`（拼接报告）、
+每步遮挡追加 `_<suffix>`。交付到素材文件夹时用「底板原名 + `_with_audio` / `_贴图版`」既有约定，
+不要发明新后缀。
+
+**每个任务固定产出一个对比视频** `<成片名>_对比.mp4`（左 = 原视频，右 = 成片，顶部烧录标签，
+右下角烧录输出帧号），由 `batch_render.py` 在最后自动追加 `batch_compare.py`，不需要写进 plan。
+它按帧序号配对两侧画面（不依赖各自的容器起始偏移），帧数/帧率/音轨都以 base 为准。
+`spec.compare: false` 可关闭。交付到素材文件夹时对比视频一并交付。
+
+## 与其他 skill 的分工
+
+| 场景 | 用谁 |
+|---|---|
+| 单个任务、要精细控制 | `transform-splice-cover` / `transform-split` / `video-sticker-restore` |
+| 一批任务、要统一确认与留痕 | **本 skill**（内部仍调用上面这些 skill 的脚本） |
+| 只做遮挡/去水印 | palmier-pro 的 `video-holy-light-censor` / `video-exact-sticker-cover` / `video-overlay-censor` / `video-local-lama-inpaint` |
+
+## 常见坑（已在本流水线里规避）
+
+* ffmpeg 不在系统 PATH；抠像/音频脚本必须用 `$VPY`。
+* `-fps_mode passthrough` 是输出侧选项，必须写在 `-i` 之后。
+* rawvideo 管道必须在 `-i -` 之前声明 `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`。
+* 分析帧（JPG/缩略）绝不能作为成片组装源。
+* 60fps / 29.75fps 原片会改变帧复制比例（24→60 每帧重复 2.5 次），必须先确认再剪。
+* 24fps + 44.1kHz 的文件多半是已换声的派生片段，不能当生成素材直接用。
+* 贴图 ROI **必须实测**（对窗口内帧做时间中值，再按「暗像素 ∪ 纯白像素」取包围盒），不要目测估；
+  估错会把脖子/头发当标题抠出来。
+* `extract_overlay_layers_v2.py` 的 `opaque_rect` 会把原片背景整块带进贴图：换装差异大的任务
+  （原片粉毛衣 → 生成段薄荷绿毛衣）贴回就是一块异色方块，必须改用带 alpha 的层类型。
+* `white_text` 默认字形上限 70×90、描边环 15px：大号标题（字高 ~100px）会被全部丢掉（0 个字形），
+  粗黑字（笔画 40–60px）会被抠成空心。用 `max_glyph_h` / `max_glyph_w` / `stroke_ring` 放宽；
+  `stroke_mode: temporal` 在 ROI 高于 96 行时曾因 `stability()` 越界崩溃（已修）。
+* **贴图层参数必须先目视验证图版，再正式渲染。** 2026-12-05 批量首轮 9 个任务里有 4 个标题贴坏：
+  `white_text` 的字形判据是「纯白像素（V>238 且 S<60）」，所以
+  ① 黄色/彩色发光字（sayusayu「Megumin CosPlay」）几乎抠不到；
+  ② 白字压在白衬衫上（alya换装-1）白字与背景连成一片，只剩碎片；
+  ③ 白描边与白衬衫相连、且左半压在插画上（rin）只剩几个残片；
+  ④ 非纯白的小图形（alya换装-3 的 ♥）被抠成小白块——用 `exclude_boxes` 把它们排除即可。
+  这些情况**不会报错**，步骤照样 rc=0、照样交付，只有看图才能发现。
+  规矩：写完 `extract_spec.json` 后先在 `chain_try/` 里跑一遍提取，把 `title.png` 与
+  「图版贴到生成段对应帧」的预览目视核对，通过再进正式 `chain/`。
+* `white_digit` 的空窗口曾只追加 1 个占位，导致 `present[t-w0]` 索引错位并越界（`IndexError`），
+  已修为按窗口长度逐帧追加；没有倒计时层时 `layers` 可以是空数组，提取/合成/验收都能跑通。
+* 批准后调整 `extract_spec.json`（去掉某层、加 `exclude_boxes`）属于实现细节，但必须在文件里加
+  `_note` 写明依据（谁的决定、实测数据），不要静默改。
+* 交付到素材文件夹的文件**不会被覆盖**：要替换已交付的成片，必须先把旧文件移入废纸篓再重跑。
