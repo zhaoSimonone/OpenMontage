@@ -209,7 +209,9 @@ def stability(frames, box, tols, strip=96):
             d = np.abs(blk[:, :, :, ch].astype(np.int16) - med[None].astype(np.int16))
             dev = d if dev is None else np.maximum(dev, d)
         for t in tols:
-            within[t] += (dev <= t).sum(axis=0)
+            # 逐条带累加到对应行；原来直接加到整块 (h, w) 上，ROI 高于 strip(96)
+            # 时第一条带就会形状不匹配而崩（white_text 的 temporal 描边模式）
+            within[t][a - y0:b - y0] += (dev <= t).sum(axis=0)
         del blk, dev
     return {t: (within[t] >= 0.80 * n) for t in tols}
 
@@ -244,6 +246,46 @@ while len(frames) < C:
     frames.append(f)
 cap.release()
 N = len(frames)
+
+_ALL_FRAMES = None
+
+
+def all_frames():
+    """The WHOLE reel, decoded on demand.
+
+    Only a layer that has to look past the cut point pays for it -- today that
+    is ``static_art``, which separates a burned-in illustration from a static
+    wall by looking at what the same spot does after the cut: either the PRE
+    median against the POST median, or (with ``post_moving``) whether the spot
+    is moving at all after the cut."""
+    global _ALL_FRAMES
+    if _ALL_FRAMES is None:
+        cap2 = cv2.VideoCapture(REEL)
+        out = []
+        while True:
+            ok, f = cap2.read()
+            if not ok:
+                break
+            out.append(f)
+        cap2.release()
+        _ALL_FRAMES = out
+    return _ALL_FRAMES
+
+
+def fill_enclosed(mask):
+    """Fill every hole fully enclosed by `mask` (flood from the border)."""
+    m = mask.astype(np.uint8)
+    seed = None
+    for y, x in ((0, 0), (0, m.shape[1] - 1), (m.shape[0] - 1, 0),
+                 (m.shape[0] - 1, m.shape[1] - 1)):
+        if m[y, x] == 0:
+            seed = (x, y)
+            break
+    if seed is None:
+        return m                      # nothing to fill from: the mask covers the ROI
+    ff = m.copy()
+    cv2.floodFill(ff, np.zeros((m.shape[0] + 2, m.shape[1] + 2), np.uint8), seed, 1)
+    return ((m == 1) | (ff == 0)).astype(np.uint8)
 H, W = frames[0].shape[:2]
 print(f"PRE {N} frames {W}x{H}")
 
@@ -330,9 +372,13 @@ for spec in SPEC["layers"]:
         n, l, st, _ = cv2.connectedComponentsWithStats(
             cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), 8)
         letters = np.zeros_like(white)
+        # 字形尺寸上限：默认 70x90 是按「白字小标题」定的；大号标题（字高 ~100px）
+        # 会被全部丢掉（实测 0 个字形）。可用 max_glyph_h / max_glyph_w 放宽。
+        max_h = int(spec.get("max_glyph_h", 70))
+        max_w = int(spec.get("max_glyph_w", 90))
         for j in range(1, n):
             x, y, w, h, area = st[j]
-            if area >= 40 and h <= 70 and w <= 90:
+            if area >= 40 and h <= max_h and w <= max_w:
                 letters[l == j] = 1
         letters = fill_small_holes(letters, int(spec.get("max_hole", 12)))
         letters[excl > 0] = 0
@@ -406,7 +452,10 @@ for spec in SPEC["layers"]:
         else:
             stable = stability(win, box, [tol])[tol]
             outline_v = int(spec.get("outline_v", 120))
-            ring = cv2.dilate(letters, np.ones((15, 15), np.uint8))
+            # 环宽默认 15px（细描边够用）。大号黑字（笔画宽 40–60px）用 15px 环
+            # 只会抠到笔画外沿，字身被漏成空心；可用 stroke_ring 放宽。
+            ring_px = int(spec.get("stroke_ring", 15))
+            ring = cv2.dilate(letters, np.ones((ring_px, ring_px), np.uint8))
             stroke = ((V < outline_v) & (ring > 0) & stable).astype(np.uint8)
             stroke = cv2.morphologyEx(stroke, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
             n3, l3, st3, _ = cv2.connectedComponentsWithStats(stroke, 8)
@@ -589,8 +638,13 @@ for spec in SPEC["layers"]:
             G = (np.median(Wt[a - w0:b - w0 + 1], axis=0) > 0.5).astype(np.uint8)
             ys, xs = np.nonzero(G)
             if len(ys) < 150:
-                boxes.append(None)
-                present.append(False)
+                # One placeholder PER FRAME, not per window: boxes/present are
+                # indexed by (t - w0) below, so a single placeholder for an
+                # empty window shifts every later window and can run past the
+                # end of the list (IndexError at the final mapping loop).
+                for _ in range(a, b + 1):
+                    boxes.append(None)
+                    present.append(False)
                 continue
             gx0, gx1 = int(xs.min()), int(xs.max()) + 1
             gy0, gy1 = int(ys.min()), int(ys.max()) + 1
@@ -660,9 +714,13 @@ for spec in SPEC["layers"]:
         # frames outside the windows have no digit
         full_boxes = [None] * C
         full_present = [False] * C
+        if len(present) != w1 - w0 + 1:
+            print(f"  [warn] digit 索引长度 {len(present)} != 窗口长度 {w1 - w0 + 1}，"
+                  f"按实际长度裁剪映射")
         for t in range(C):
-            if w0 <= t <= w1 and present[t - w0]:
-                full_boxes[t] = boxes[t - w0]
+            idx = t - w0
+            if 0 <= idx < len(present) and present[idx]:
+                full_boxes[t] = boxes[idx]
                 full_present[t] = True
         json.dump({"boxes": full_boxes, "present": full_present,
                    "windows": windows, "fill_bgr": [255.0, 255.0, 255.0]},
@@ -672,10 +730,300 @@ for spec in SPEC["layers"]:
         # the digit is composited per frame, it is not a fixed plate
         geom["DIGIT_DYNAMIC"] = True
 
+    # ============================================================ colour text
+    elif kind == "color_text":
+        # A caption whose SHAPE never moves but whose FILL colour pulses
+        # (orange -> yellow -> orange, ~3 s period on the reels seen so far).
+        #
+        # A static plate cannot represent it: the temporal median blends the
+        # phases into a colour that never appears on screen, and picking one
+        # frame freezes the animation.  So the ALPHA comes from the median (the
+        # shape is static) and the COLOUR is taken from every frame -- the
+        # plate is written per frame and composited through anim_meta.json.
+        #
+        # The glyph mask is the AND over the whole window of "bright fill OR
+        # white outline".  A moving garment is bright in some frames and not in
+        # others, so it never survives the AND; the caption does.
+        tx0, ty0, tx1, ty1 = spec["roi"]
+        box = (tx0, ty0, tx1, ty1)
+        w0, w1 = spec.get("window", [0, PRE_END - 1])
+        w0, w1 = max(0, w0), min(PRE_END - 1, w1)
+        win = frames[w0:w1 + 1]
+        v_min = int(spec.get("v_min", 225))
+        s_min = int(spec.get("s_min", 80))
+        h_lo, h_hi = spec.get("hue", [6, 42])
+        white_v = int(spec.get("white_v", 238))
+        white_s = int(spec.get("white_s", 60))
+        acc = np.ones((ty1 - ty0, tx1 - tx0), bool)
+        for fr in win:
+            hsv = cv2.cvtColor(fr[ty0:ty1, tx0:tx1], cv2.COLOR_BGR2HSV)
+            Hh = hsv[:, :, 0].astype(np.int16)
+            S = hsv[:, :, 1].astype(np.int16)
+            V = hsv[:, :, 2].astype(np.int16)
+            acc &= (V > v_min) & (((S > s_min) & (Hh >= h_lo) & (Hh <= h_hi))
+                                  | ((V > white_v) & (S < white_s)))
+        excl = np.zeros((ty1 - ty0, tx1 - tx0), np.uint8)
+        for bx0, by0, bx1, by1 in spec.get("exclude_boxes", []):
+            xa, xb = max(0, bx0 - tx0), min(tx1 - tx0, bx1 - tx0)
+            ya, yb = max(0, by0 - ty0), min(ty1 - ty0, by1 - ty0)
+            if xb > xa and yb > ya:
+                excl[ya:yb, xa:xb] = 1
+        acc &= (excl == 0)
+        n, l, st, _ = cv2.connectedComponentsWithStats(
+            cv2.morphologyEx(acc.astype(np.uint8), cv2.MORPH_CLOSE,
+                             np.ones((3, 3), np.uint8)), 8)
+        letters = np.zeros(acc.shape, np.uint8)
+        min_area = int(spec.get("min_glyph_area", 200))
+        for j in range(1, n):
+            if st[j, 4] >= min_area:
+                letters[l == j] = 1
+        # Pinholes only: the counters of a/o/p/e are real holes in the graphic.
+        letters = fill_small_holes(letters, int(spec.get("max_hole", 200)))
+        letters[excl > 0] = 0
+        if not letters.sum():
+            raise SystemExit(f"layer {name}: empty core")
+        med = temporal_median(win, box)
+        core = cv2.morphologyEx(letters, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        big = cv2.dilate(core, np.ones((3, 3), np.uint8))
+        far = (cv2.erode((1 - big).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+        if far.sum() < 50:
+            far = (cv2.erode((1 - big).astype(np.uint8), np.ones((1, 1), np.uint8)) > 0)
+        B = nearest_field(far, med.astype(np.float32))
+        P = nearest_field(core, med.astype(np.float32))
+        _col, a = matte(med.astype(np.float32), core, P=P, B=B,
+                        far_erode=1, band_dilate=3)
+        cbb = bbox_of(core)
+        pad = int(spec.get("pad", 4))
+        cbb = [max(0, cbb[0] - pad), max(0, cbb[1] - pad),
+               min(med.shape[1], cbb[2] + pad), min(med.shape[0], cbb[3] + pad)]
+        bb = [tx0 + cbb[0], ty0 + cbb[1], tx0 + cbb[2], ty0 + cbb[3]]
+        os.makedirs(f"{LAY}/{name}", exist_ok=True)
+        full = [[] for _ in range(C)]
+        for t in range(w0, w1 + 1):
+            sub = frames[t][ty0:ty1, tx0:tx1].astype(np.float32)
+            Pt = nearest_field(core, sub)
+            col = edge_colour(sub, Pt, a)
+            rgba = np.dstack([
+                np.clip(col[cbb[1]:cbb[3], cbb[0]:cbb[2]], 0, 255).astype(np.uint8),
+                np.clip(a[cbb[1]:cbb[3], cbb[0]:cbb[2]] * 255, 0, 255).astype(np.uint8)])
+            cv2.imwrite(f"{LAY}/{name}/{name}_{t:04d}_0.png", rgba)
+            full[t].append(bb)
+        ANIM.append({"name": name, "dir": name, "from": w0, "to": w1,
+                     "z": spec.get("z", 0), "boxes": full})
+        print(f"  colour text: core {int(core.sum())} px, {w1 - w0 + 1} per-frame "
+              f"plates, bbox {bb}")
+
+    # ============================================================ colour digit
+    elif kind == "color_digit":
+        # Countdown digits whose FILL and OUTLINE both pulse in colour, and
+        # which can VANISH for a few frames between two values.
+        #
+        # white_digit cannot see them (its mask is hard-coded to low-saturation
+        # white) and it writes ONE plate per window, so a window that contains
+        # a gap would paste a digit on frames that never had one.  Here the
+        # plate is built PER FRAME: presence, shape and colour all come from the
+        # frame itself; only the outline SHAPE is pooled over the segment, so a
+        # dark garment sliding past cannot be mistaken for the outline.
+        dx0, dy0, dx1, dy1 = spec["roi"]
+        roi = (dx0, dy0, dx1, dy1)
+        w0, w1 = spec.get("window", [0, PRE_END - 1])
+        w0, w1 = max(0, w0), min(C - 1, w1)
+        col = spec.get("color", {})
+        v_min = int(col.get("v_min", 230))
+        s_min = int(col.get("s_min", 100))
+        h_lo, h_hi = col.get("hue", [8, 40])
+        min_px = int(spec.get("min_glyph_px", 400))
+        out_v = int(spec.get("outline_v", 120))
+        out_s = int(spec.get("outline_s", 120))
+        out_r = int(spec.get("outline_radius", 8))
+        out_frac = float(spec.get("outline_frac", 0.5))
+
+        fills, present_t = [], []
+        for t in range(w0, w1 + 1):
+            hsv = cv2.cvtColor(frames[t][dy0:dy1, dx0:dx1], cv2.COLOR_BGR2HSV)
+            Hh = hsv[:, :, 0].astype(np.int16)
+            S = hsv[:, :, 1].astype(np.int16)
+            V = hsv[:, :, 2].astype(np.int16)
+            f = ((V > v_min) & (S > s_min) & (Hh >= h_lo) & (Hh <= h_hi)).astype(np.uint8)
+            f = cv2.morphologyEx(f, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+            nn, ll, ss, _ = cv2.connectedComponentsWithStats(f, 8)
+            g = np.zeros_like(f)
+            for j in range(1, nn):
+                if ss[j, 4] >= min_px:
+                    g[ll == j] = 1
+            fills.append(g)
+            present_t.append(bool(g.sum()))
+        # segments of consecutive present frames
+        segs, start = [], None
+        for i, p in enumerate(present_t):
+            if p and start is None:
+                start = i
+            if (not p) and start is not None:
+                segs.append((w0 + start, w0 + i - 1))
+                start = None
+        if start is not None:
+            segs.append((w0 + start, w0 + len(present_t) - 1))
+        print(f"  digit segments: {segs}")
+
+        full_boxes = [None] * C
+        full_present = [False] * C
+        for a, b in segs:
+            G = (np.median(np.stack(fills[a - w0:b - w0 + 1]), axis=0) > 0.5).astype(np.uint8)
+            ring = ((cv2.dilate(G, np.ones((2 * out_r + 1,) * 2, np.uint8)) > 0)
+                    & (G == 0))
+            dark = np.zeros(G.shape, np.float32)
+            for t in range(a, b + 1):
+                hsv = cv2.cvtColor(frames[t][dy0:dy1, dx0:dx1], cv2.COLOR_BGR2HSV)
+                S = hsv[:, :, 1].astype(np.int16)
+                V = hsv[:, :, 2].astype(np.int16)
+                dark += ((V < out_v) & (S < out_s)).astype(np.float32)
+            outline = ((ring > 0) & (dark >= out_frac * (b - a + 1))).astype(np.uint8)
+            outline = cv2.morphologyEx(outline, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+            core = fill_small_holes(
+                cv2.morphologyEx(G | outline, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)),
+                int(spec.get("max_hole", 12)))
+            ys, xs = np.nonzero(core)
+            if len(ys) == 0:
+                continue
+            pad = int(spec.get("pad", 4))
+            bx0 = max(dx0, dx0 + int(xs.min()) - pad)
+            by0 = max(dy0, dy0 + int(ys.min()) - pad)
+            bx1 = min(dx1, dx0 + int(xs.max()) + 1 + pad)
+            by1 = min(dy1, dy0 + int(ys.max()) + 1 + pad)
+            sub_core = core[by0 - dy0:by1 - dy0, bx0 - dx0:bx1 - dx0]
+            for t in range(a, b + 1):
+                sub = frames[t][by0:by1, bx0:bx1].astype(np.float32)
+                P = nearest_field(sub_core, sub)
+                far = (cv2.erode((1 - sub_core).astype(np.uint8),
+                                 np.ones((3, 3), np.uint8)) > 0)
+                B = nearest_field(far, sub)
+                band = ((cv2.dilate(sub_core, np.ones((3, 3), np.uint8))
+                         & (1 - sub_core)).astype(np.float32))
+                a_d = np.where(sub_core > 0, 1.0,
+                               projection_alpha(sub, P, B, band)).astype(np.float32)
+                rgba = np.dstack([np.clip(edge_colour(sub, P, a_d), 0, 255).astype(np.uint8),
+                                  np.clip(a_d * 255, 0, 255).astype(np.uint8)])
+                cv2.imwrite(f"{LAY}/digit/d{t:04d}.png", rgba)
+                full_boxes[t] = [bx0, by0, bx1, by1]
+                full_present[t] = True
+            print(f"  segment f{a}..f{b}: glyph {int(G.sum())}px outline "
+                  f"{int(outline.sum())}px core {int(core.sum())}px bbox "
+                  f"{[bx0, by0, bx1, by1]}")
+        json.dump({"boxes": full_boxes, "present": full_present,
+                   "windows": [list(s) for s in segs], "fill_bgr": [255.0, 255.0, 255.0]},
+                  open(f"{LAY}/digit_meta.json", "w"))
+        geom["DIGIT_ROI"] = [dx0, dy0, dx1, dy1]
+        geom["DIGIT_WINDOWS"] = [list(s) for s in segs]
+        geom["DIGIT_DYNAMIC"] = True
+
+    # ============================================================ static art
+    elif kind == "static_art":
+        # A large, hard-edged, OPAQUE illustration burned over the subject.
+        #
+        # opaque_rect would paste the subject's pixels with it (the original
+        # person is underneath), and the four colour-based layer types cannot
+        # see it.  What separates the art from the scene is TIME: the art is
+        # frozen for the whole PRE window, and it is GONE after the cut.  A
+        # static wall is frozen too -- but it looks the same before and after
+        # the cut.  So:
+        #
+        #     art = stable inside PRE  AND  PRE median != POST median
+        #
+        # The remaining false positives are the parts of the static background
+        # that the subject covers only on one side of the cut (a door strip);
+        # `exclude_boxes` removes those explicitly.
+        #
+        # `post_moving: true` switches the second half of the test from "PRE
+        # median != POST median" to "this spot is MOVING after the cut".  Use it
+        # when the reel's own POST section wears a same-coloured costume (a
+        # witch hat in both halves, say): the median test then reads the hat as
+        # background and bites holes out of it.  A wall stays frozen after the
+        # cut, so it is still excluded.
+        ax0, ay0, ax1, ay1 = spec["roi"]
+        w0, w1 = spec.get("window", [0, PRE_END - 1])
+        w0, w1 = max(0, w0), min(PRE_END - 1, w1)
+        allf = all_frames()
+        pw = spec.get("post_window", [PRE_END, len(allf) - 1])
+        p0, p1 = max(0, int(pw[0])), min(len(allf) - 1, int(pw[1]))
+        if p1 < p0:
+            raise SystemExit(f"layer {name}: post_window {pw} has no frames")
+        pre = np.stack([frames[t][ay0:ay1, ax0:ax1] for t in range(w0, w1 + 1)]).astype(np.int16)
+        post = np.stack([allf[t][ay0:ay1, ax0:ax1] for t in range(p0, p1 + 1)]).astype(np.int16)
+        mpre = np.median(pre, axis=0)
+        mpost = np.median(post, axis=0)
+        dev = np.abs(pre - mpre.astype(np.int16)).max(axis=3)
+        stable = (dev <= int(spec.get("stable_tol", 30))).mean(axis=0) >= float(spec.get("stable_frac", 0.90))
+        if spec.get("post_moving"):
+            prange = (post.max(axis=0) - post.min(axis=0)).max(axis=2)
+            m = (stable & (prange > int(spec.get("post_tol", 14)))).astype(np.uint8)
+            how = f"POST range > {int(spec.get('post_tol', 14))}"
+        else:
+            diff = np.abs(mpre - mpost).max(axis=2)
+            m = (stable & (diff > int(spec.get("diff_tol", 45)))).astype(np.uint8)
+            how = f"PRE/POST median diff > {int(spec.get('diff_tol', 45))}"
+        # A static wall is only excluded where it looks the SAME before and
+        # after the cut.  Where the subject covers it on one side only (the
+        # bottom-right corner of a reel whose subject steps aside), the
+        # difference test lets the wall through.  `bg_like` drops bright,
+        # unsaturated pixels -- the art's own white areas are interior, so
+        # `fill_enclosed` below puts them back; a wall touching the ROI border
+        # is not enclosed and stays out.
+        bg = spec.get("bg_like")
+        if bg:
+            hsv_pre = cv2.cvtColor(mpre.astype(np.uint8), cv2.COLOR_BGR2HSV)
+            wall = ((hsv_pre[:, :, 2].astype(np.int16) > int(bg.get("v_min", 170)))
+                    & (hsv_pre[:, :, 1].astype(np.int16) < int(bg.get("s_max", 45))))
+            m[wall] = 0
+        for bx0, by0, bx1, by1 in spec.get("exclude_boxes", []):
+            xa, xb = max(0, bx0 - ax0), min(ax1 - ax0, bx1 - ax0)
+            ya, yb = max(0, by0 - ay0), min(ay1 - ay0, by1 - ay0)
+            if xb > xa and yb > ya:
+                m[ya:yb, xa:xb] = 0
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        k = int(spec.get("close", 11))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+        if spec.get("fill_holes", True):
+            m = fill_enclosed(m)
+        n, l, st, _ = cv2.connectedComponentsWithStats(m, 8)
+        min_area = int(spec.get("min_area", 20000))
+        core = np.zeros_like(m)
+        for j in range(1, n):
+            if st[j, 4] >= min_area:
+                core[l == j] = 1
+        if not core.sum():
+            raise SystemExit(f"layer {name}: empty core")
+        med = mpre.astype(np.uint8)
+        big = cv2.dilate(core, np.ones((3, 3), np.uint8))
+        far = (cv2.erode((1 - big).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+        B = nearest_field(far, med.astype(np.float32))
+        P = nearest_field(core, med.astype(np.float32))
+        col, a = matte(med.astype(np.float32), core, P=P, B=B,
+                       far_erode=1, band_dilate=3)
+        cbb = bbox_of(core)
+        pad = int(spec.get("pad", 4))
+        cbb = [max(0, cbb[0] - pad), max(0, cbb[1] - pad),
+               min(med.shape[1], cbb[2] + pad), min(med.shape[0], cbb[3] + pad)]
+        bb = save_layer(name, col[cbb[1]:cbb[3], cbb[0]:cbb[2]],
+                        a[cbb[1]:cbb[3], cbb[0]:cbb[2]] * 255,
+                        (ax0 + cbb[0], ay0 + cbb[1], ax0 + cbb[2], ay0 + cbb[3]),
+                        pre_cropped=True)
+        plates.append({"name": name, "file": f"{name}.png", "bbox": bb,
+                       "from": spec.get("from", 0),
+                       "to": spec.get("to", PRE_END - 1), "z": spec.get("z", 0)})
+        print(f"  static art: core {int(core.sum())} px "
+              f"(stable {stable.mean() * 100:.1f}% of ROI, {how}, "
+              f"POST window f{p0}..f{p1})")
+
     else:
         raise SystemExit(f"unknown layer type {kind}")
 
 json.dump(geom, open(f"{LAY}/overlay_geom.json", "w"), indent=2)
+# compose_splice_yuv.py 无条件读 digit_meta.json；没有倒计时层时也要给一个空表，
+# 否则任何不含 white_digit 的 spec 都会让合成器 FileNotFoundError。
+if not os.path.exists(f"{LAY}/digit_meta.json"):
+    json.dump({"boxes": [None] * C, "present": [False] * C, "windows": [],
+               "fill_bgr": [255.0, 255.0, 255.0]},
+              open(f"{LAY}/digit_meta.json", "w"))
 if ANIM:
     json.dump({"layers": ANIM}, open(f"{LAY}/anim_meta.json", "w"))
 print("\nplates:", json.dumps(plates, indent=2))

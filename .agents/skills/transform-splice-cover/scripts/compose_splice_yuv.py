@@ -87,7 +87,7 @@ def probe_size(path):
 def probe_vstart(path):
     """Start PTS of the first video stream (0.0 when it starts at zero)."""
     out = subprocess.run(
-        ["/opt/homebrew/bin/ffprobe", "-v", "error", "-select_streams", "v:0",
+        [FFPROBE, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=start_time", "-of", "csv=p=0", path],
         capture_output=True, text=True).stdout.strip()
     try:
@@ -116,6 +116,60 @@ def read_yuv420(path, w, h):
     return (a[:, :w * h].reshape(n, h, w),
             a[:, w * h:w * h + w * h // 4].reshape(n, h // 2, w // 2),
             a[:, w * h + w * h // 4:].reshape(n, h // 2, w // 2))
+
+
+def read_yuv420_range(path, w, h, start, count):
+    """Decode frames [start, start+count) of `path` to planar yuv420p.
+
+    Selection is by DECODED FRAME NUMBER (`select='gte(n,start)'`), never by
+    `-ss`/`-t`: a container whose video stream starts at a non-zero pts would
+    otherwise shift every index.  Used only for the optional POST source, so a
+    long generated clip does not have to be held in memory in full.
+    """
+    fs = w * h * 3 // 2
+    raw = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", path,
+         "-vf", f"select='gte(n\\,{start})'", "-fps_mode", "passthrough",
+         "-frames:v", str(count),
+         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+        capture_output=True).stdout
+    n = len(raw) // fs
+    a = np.frombuffer(raw[:n * fs], np.uint8).reshape(n, fs)
+    return (a[:, :w * h].reshape(n, h, w),
+            a[:, w * h:w * h + w * h // 4].reshape(n, h // 2, w // 2),
+            a[:, w * h + w * h // 4:].reshape(n, h // 2, w // 2))
+
+
+def cover_into_raster(Y, U, V, w1, h1, label):
+    """Aspect-preserving COVER + centre crop of planar yuv420p into (W, H).
+
+    A plain resize to (W, H) would apply two different scale factors and shear
+    the person by the aspect mismatch (skill 1.3: a clip may be scaled/cropped,
+    never stretched).  Even crop offsets keep the luma and the chroma on the
+    same sampling grid.
+    """
+    if Y.shape[1] == H and Y.shape[2] == W:
+        return Y, U, V
+    s = max(W / w1, H / h1)
+    sw = int(np.ceil(w1 * s)); sw += sw % 2
+    sh = int(np.ceil(h1 * s)); sh += sh % 2
+    ox = ((sw - W) // 2) & ~1
+    oy = ((sh - H) // 2) & ~1
+    print(f"scaling {label} {w1}x{h1} -> cover {sw}x{sh} -> crop {W}x{H} "
+          f"(aspect {w1/h1:.6f} vs reel {W/H:.6f}; uniform scale x{s:.6f}, "
+          f"cropped {sw-W}x{sh-H} px)")
+    # INTER_AREA for a >2x downscale: INTER_CUBIC does NOT band-limit, it
+    # aliases (and over-sharpens) the luma of a 1792x3184 source scaled to
+    # 720x1280, which shows up as shimmer on moving hair.
+    yi = cv2.INTER_AREA if sw < w1 else cv2.INTER_CUBIC
+    ci = cv2.INTER_AREA if sw // 2 < w1 // 2 else cv2.INTER_LINEAR
+    Y = np.stack([cv2.resize(f, (sw, sh), interpolation=yi) for f in Y])
+    U = np.stack([cv2.resize(f, (sw // 2, sh // 2), interpolation=ci) for f in U])
+    V = np.stack([cv2.resize(f, (sw // 2, sh // 2), interpolation=ci) for f in V])
+    Y = Y[:, oy:oy + H, ox:ox + W]
+    U = U[:, oy // 2:(oy + H) // 2, ox // 2:(ox + W) // 2]
+    V = V[:, oy // 2:(oy + H) // 2, ox // 2:(ox + W) // 2]
+    return Y, U, V
 
 
 def rgb_to_yuv709_limited(bgr):
@@ -200,33 +254,7 @@ N1, N = len(v1Y), len(rY)
 print(f"video1 {N1} frames {v1Y.shape[2]}x{v1Y.shape[1]}, reel {N} frames {W}x{H}, C={C}")
 
 # ---- scale video1 into the reel's raster, in the YUV domain ---------------
-if v1Y.shape[1] != H or v1Y.shape[2] != W:
-    w1, h1 = v1Y.shape[2], v1Y.shape[1]
-    # Aspect-preserving COVER + centre crop.  A plain resize to (W, H) would
-    # apply two different scale factors and shear the person by the aspect
-    # mismatch (skill 1.3: video1 may be scaled/cropped, never stretched).
-    s = max(W / w1, H / h1)
-    sw = int(np.ceil(w1 * s)); sw += sw % 2
-    sh = int(np.ceil(h1 * s)); sh += sh % 2
-    # even crop offsets keep the luma and the chroma on the same sampling grid
-    ox = ((sw - W) // 2) & ~1
-    oy = ((sh - H) // 2) & ~1
-    print(f"scaling video1 {w1}x{h1} -> cover {sw}x{sh} -> crop {W}x{H} "
-          f"(aspect {w1/h1:.6f} vs reel {W/H:.6f}; uniform scale x{s:.6f}, "
-          f"cropped {sw-W}x{sh-H} px)")
-    # INTER_AREA for a >2x downscale: INTER_CUBIC does NOT band-limit, it
-    # aliases (and over-sharpens) the luma of a 1792x3184 source scaled to
-    # 720x1280, which shows up as shimmer on moving hair.
-    yi = cv2.INTER_AREA if sw < w1 else cv2.INTER_CUBIC
-    ci = cv2.INTER_AREA if sw // 2 < w1 // 2 else cv2.INTER_LINEAR
-    v1Y = np.stack([cv2.resize(f, (sw, sh), interpolation=yi) for f in v1Y])
-    v1U = np.stack([cv2.resize(f, (sw // 2, sh // 2), interpolation=ci)
-                     for f in v1U])
-    v1V = np.stack([cv2.resize(f, (sw // 2, sh // 2), interpolation=ci)
-                     for f in v1V])
-    v1Y = v1Y[:, oy:oy + H, ox:ox + W]
-    v1U = v1U[:, oy // 2:(oy + H) // 2, ox // 2:(ox + W) // 2]
-    v1V = v1V[:, oy // 2:(oy + H) // 2, ox // 2:(ox + W) // 2]
+v1Y, v1U, v1V = cover_into_raster(v1Y, v1U, v1V, V1W, V1H, "video1")
 
 # ---- exposure match of the INSERTED clip to the reference ------------------
 # The inserted clip and the reference are two takes of the same room.  Fitted
@@ -243,6 +271,56 @@ if abs(LUMA_OFFSET) > 0.01:
 # ---- frame-copy resample: keep video1 at its native 1x speed -------------
 SRC_FPS = probe_fps(V1)
 OUT_FPS = probe_fps(REEL)
+
+# ---- optional: the POST segment may come from another source -------------
+# Env POST_SRC = a clip whose frames fill the output from C onward instead of
+# the reel's own POST frames; POST_START = its first source frame (decoded
+# frame number); POST_MAX_SRC = optional last usable source frame.
+# The reel still supplies the raster, the frame rate, the output length and
+# the audio.  Mapping is frame-copy, identical to video1's: output j (j = k-C)
+# reads source frame POST_START + floor(j * post_fps / out_fps).  When the
+# source cannot fill the reel's POST slot the output gets SHORTER -- never a
+# held tail frame, never a stretch -- and that needs POST_ALLOW_SHORT=1 because
+# the audio copied from the reel would then overhang the picture.
+POST_SRC = os.environ.get("POST_SRC")
+NOUT = N
+post_map = None
+pY = pU = pV = None
+if POST_SRC:
+    POST_START = int(os.environ.get("POST_START", "0"))
+    POST_MAX_SRC = os.environ.get("POST_MAX_SRC")
+    pw, ph = probe_size(POST_SRC)
+    POST_FPS = probe_fps(POST_SRC)
+    slot = N - C
+    need_src = int(np.ceil(slot * POST_FPS / OUT_FPS)) + 1
+    pY, pU, pV = read_yuv420_range(POST_SRC, pw, ph, POST_START, need_src)
+    NP = len(pY)
+    if POST_MAX_SRC is not None:
+        NP = min(NP, int(POST_MAX_SRC) - POST_START + 1)
+        pY, pU, pV = pY[:NP], pU[:NP], pV[:NP]
+    pY, pU, pV = cover_into_raster(pY, pU, pV, pw, ph, "post")
+    post_map = []
+    for j in range(slot):
+        idx = int(np.floor(j * POST_FPS / OUT_FPS))
+        if idx > NP - 1:
+            break
+        post_map.append(idx)
+    NOUT = C + len(post_map)
+    print(f"POST source {os.path.basename(POST_SRC)}: {NP} frames from source "
+          f"{POST_START} @ {POST_FPS}fps -> {len(post_map)} output frames "
+          f"(reel POST slot {slot}); distinct {len(set(post_map))}, "
+          f"duplicated {len(post_map) - len(set(post_map))}")
+    if NOUT != N:
+        if os.environ.get("POST_ALLOW_SHORT") != "1":
+            raise SystemExit(
+                f"POST source fills only {len(post_map)}/{slot} frames -> output "
+                f"{NOUT} frames instead of {N}. The audio copied from the reel "
+                f"would overhang the picture. Set POST_ALLOW_SHORT=1 to accept a "
+                f"shorter output (retime the audio yourself), or give a longer "
+                f"POST source.")
+        print(f"WARNING: output is {NOUT} frames, {N - NOUT} shorter than the "
+              f"reel; the audio is copied from the reel and overhangs unless "
+              f"retimed.")
 # Optional playback speed of the INSERTED clip (env V1_SPEED, default 1.0).
 # 1x is the default and the preferred choice: it is the take's real tempo.
 # A speed-up is only used when the user explicitly asks for it because the
@@ -507,9 +585,18 @@ def compose(k, with_overlay=True):
     bit-exactly.
     """
     if k >= C:
-        y = rY[k].astype(np.float32)
-        u = rU[k].astype(np.float32)
-        v = rV[k].astype(np.float32)
+        if post_map is not None:
+            j = k - C
+            if j >= len(post_map):
+                raise SystemExit(f"output frame {k} is past the POST source's "
+                                 f"{len(post_map)} frames")
+            y = pY[post_map[j]].astype(np.float32)
+            u = pU[post_map[j]].astype(np.float32)
+            v = pV[post_map[j]].astype(np.float32)
+        else:
+            y = rY[k].astype(np.float32)
+            u = rU[k].astype(np.float32)
+            v = rV[k].astype(np.float32)
         if not with_overlay:
             return y, u, v
         for op in frame_ops(k):
@@ -545,13 +632,13 @@ def to_bgr(y, u, v):
 
 qa_ks = sorted(set([0, 1, 30, 60, 90, 120, 150, 180, 210] +
                    list(range(max(0, C - 12), C + 2)) +
-                   [270, 300, N - 2, N - 1]))
+                   [270, 300, NOUT - 2, NOUT - 1]))
 for k in qa_ks:
-    if not (0 <= k < N):
+    if not (0 <= k < NOUT):
         continue
     cv2.imwrite(f"{QA}/out_k{k:03d}.png", to_bgr(*compose(k, True)))
     cv2.imwrite(f"{QA}/plain_k{k:03d}.png", to_bgr(*compose(k, False)))
-bnd = [to_bgr(*compose(k, True)) for k in range(max(0, C - 3), min(N, C + 3))]
+bnd = [to_bgr(*compose(k, True)) for k in range(max(0, C - 3), min(NOUT, C + 3))]
 rows = []
 for r in range(0, len(bnd), 3):
     ch = bnd[r:r + 3]
@@ -613,10 +700,13 @@ def encode(path, with_overlay):
            "-pix_fmt", "yuv420p",
            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
            "-color_range", "tv", "-vf", f"{shift}setsar=1",
+           # `setpts` 之后滤镜图不再带帧率信息，部分 ffmpeg 构建（实测 7.0）会让编码器
+           # 回退到 25fps 并按 30->25 丢帧（294 帧 -> 245 帧）。显式声明输出帧率。
+           "-r", str(FPS),
            "-c:a", "copy", "-movflags", "+faststart", "-video_track_timescale", "15360", path]
     print(f"encoding {os.path.basename(path)} (overlay={with_overlay})")
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    for k in range(N):
+    for k in range(NOUT):
         y, u, v = compose(k, with_overlay)
         buf = np.concatenate([y.ravel(), u.ravel(), v.ravel()]).astype(np.uint8)
         assert buf.size == W * H * 3 // 2, buf.size
@@ -648,7 +738,11 @@ def encode(path, with_overlay):
 
 encode(f"{OUT}/成片_最终含贴图.mp4", True)
 encode(f"{OUT}/中间版_无贴图替换版.mp4", False)
-json.dump({"mapping": mapping, "C": C, "N": N, "N1": N1,
+json.dump({"mapping": mapping, "C": C, "N": N, "NOUT": NOUT, "N1": N1,
+           "post_source": ({"path": POST_SRC,
+                            "start": int(os.environ.get("POST_START", "0")),
+                            "fps": POST_FPS, "frames_used": len(post_map),
+                            "mapping": post_map} if post_map is not None else None),
            "src_fps": SRC_FPS, "out_fps": OUT_FPS, "v1_speed": SPEED,
            "v1_map": MAP_FILE or None, "mapping_mode": MAP_MODE,
            "mapping_rule": (f"explicit phase-aligned monotonic map from {MAP_FILE} "

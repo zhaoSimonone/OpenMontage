@@ -2,9 +2,12 @@
 """Full-frame verification for a transform-splice-cover result.
 
 Checks (skill section 7):
-  1  container parity with the source reel (frames / fps / res / SAR / duration)
+  1  container parity with the source reel (frames / fps / res / SAR / duration);
+     against the recorded NOUT when a replaced POST source shortened the output
   2  front segment 0..C-1 comes from video1 through the recorded mapping
   3  front segment C..end equals the reel's original POST frames (per-frame PSNR)
+     -- or, when build_meta records a post_source, the replaced post source
+     rebuilt in YUV through the recorded mapping, plus a cut-frame check
   4  boundary frames C-1 / C / C+1 written out
   5  front-segment action phase correlated against the reel PRE
   6  black-occlusion detection result (0 is a valid, reportable outcome)
@@ -15,7 +18,7 @@ Checks (skill section 7):
  10  dynamic digit: per-frame alpha changes only at the expected transitions
  11  restoration residual vs the x264 quantisation floor (skill 4.6)
  12  glyph fidelity vs the original reel frame
- 13  audio decode MD5 / duration
+ 13  audio decode MD5 / duration (plus an overhang warning on a shorter output)
  14  side-by-side comparison video (left = reel, right = final)
 
 usage: verify_splice.py <v1> <reel> <final> <plain> <rootdir>
@@ -77,13 +80,77 @@ def audio_md5(path):
     return out.strip().split("=")[-1] if "=" in out else out.strip()
 
 
+def probe_size(path):
+    out = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=width,height", "-of", "json", path],
+                         capture_output=True, text=True).stdout
+    v = json.loads(out)["streams"][0]
+    return int(v["width"]), int(v["height"])
+
+
+def read_yuv420_range(path, w, h, start, count):
+    """Decode frames [start, start+count) of `path` to planar yuv420p.
+
+    Byte-for-byte the same read the compositor uses (select by DECODED frame
+    number, `-fps_mode passthrough`), so the POST comparison below rebuilds
+    exactly what was written and not an approximation of it.  A cv2 BGR read
+    plus a cv2 resize would differ in both the colour matrix and the scaler
+    and would report a false failure.
+    """
+    fs = w * h * 3 // 2
+    raw = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", path,
+         "-vf", f"select='gte(n\\,{start})'", "-fps_mode", "passthrough",
+         "-frames:v", str(count),
+         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+        capture_output=True).stdout
+    n = len(raw) // fs
+    a = np.frombuffer(raw[:n * fs], np.uint8).reshape(n, fs)
+    return (a[:, :w * h].reshape(n, h, w),
+            a[:, w * h:w * h + w * h // 4].reshape(n, h // 2, w // 2),
+            a[:, w * h + w * h // 4:].reshape(n, h // 2, w // 2))
+
+
+def cover_into_raster(Y, U, V, w1, h1):
+    """Same aspect-preserving COVER + centre crop as compose_splice_yuv.py."""
+    if Y.shape[1] == H and Y.shape[2] == W:
+        return Y, U, V
+    s = max(W / w1, H / h1)
+    sw = int(np.ceil(w1 * s)); sw += sw % 2
+    sh = int(np.ceil(h1 * s)); sh += sh % 2
+    ox = ((sw - W) // 2) & ~1
+    oy = ((sh - H) // 2) & ~1
+    yi = cv2.INTER_AREA if sw < w1 else cv2.INTER_CUBIC
+    ci = cv2.INTER_AREA if sw // 2 < w1 // 2 else cv2.INTER_LINEAR
+    Y = np.stack([cv2.resize(f, (sw, sh), interpolation=yi) for f in Y])
+    U = np.stack([cv2.resize(f, (sw // 2, sh // 2), interpolation=ci) for f in U])
+    V = np.stack([cv2.resize(f, (sw // 2, sh // 2), interpolation=ci) for f in V])
+    return (Y[:, oy:oy + H, ox:ox + W],
+            U[:, oy // 2:(oy + H) // 2, ox // 2:(ox + W) // 2],
+            V[:, oy // 2:(oy + H) // 2, ox // 2:(ox + W) // 2])
+
+
+def psnr(a, b):
+    mse = float(((a.astype(np.float32) - b.astype(np.float32)) ** 2).mean())
+    return 99.0 if mse < 1e-9 else float(10 * np.log10(255.0 * 255.0 / mse))
+
+
 pr, pf = probe(REEL), probe(FINAL)
-rep["container"] = {"reel": pr, "final": pf,
-                    "match": (pr["frames"] == pf["frames"] and pr["fps"] == pf["fps"]
+# The compositor records the output length it actually wrote (NOUT).  It equals
+# the reel's frame count on the default path; with a replaced POST source that
+# cannot fill the reel's POST slot the output is deliberately SHORTER, so the
+# container check has to be against NOUT, not against the reel.
+PS = bm.get("post_source")
+NOUT = int(bm.get("NOUT") or pr["frames"])
+SAME_LEN = NOUT == pr["frames"]
+rep["container"] = {"reel": pr, "final": pf, "expected_frames": NOUT,
+                    "output_shorter_than_reel": not SAME_LEN,
+                    "match": (pf["frames"] == NOUT and pr["fps"] == pf["fps"]
                               and pr["width"] == pf["width"] and pr["height"] == pf["height"]
-                              and abs(pr["duration"] - pf["duration"]) < 0.02
+                              and (abs(pr["duration"] - pf["duration"]) < 0.02 or not SAME_LEN)
                               and pf["sar"] == "1:1")}
-print(f"container match: {rep['container']['match']}  frames {pf['frames']} (reel {pr['frames']}) "
+print(f"container match: {rep['container']['match']}  frames {pf['frames']} "
+      f"(expected {NOUT}, reel {pr['frames']}) "
       f"fps {pf['fps']} dur {pf['duration']} sar {pf['sar']}")
 
 v1 = read_all(V1)
@@ -120,18 +187,70 @@ else:
                   (tfill, FB, "title_fill", 0, 10 ** 9)]
 
 # ---- 3. POST fidelity ----
-psnr, maxd = [], []
-for k in range(C, N):
-    a = reel[k].astype(np.float32)
-    b = final[k].astype(np.float32)
-    mse = float(((a - b) ** 2).mean())
-    psnr.append(99.0 if mse < 1e-9 else 10 * np.log10(255.0 * 255.0 / mse))
-    maxd.append(float(np.abs(a - b).max()))
-rep["post_section"] = {"frames_checked": len(psnr),
-                       "psnr_min": round(min(psnr), 2) if psnr else None,
-                       "psnr_mean": round(float(np.mean(psnr)), 2) if psnr else None,
-                       "max_abs_diff": max(maxd) if maxd else None}
-print(f"POST PSNR min={min(psnr):.2f} mean={np.mean(psnr):.2f} maxdiff={max(maxd):.0f}")
+if PS:
+    # The POST segment came from another clip (env POST_SRC in the compositor),
+    # so comparing the final against the reel's own POST frames would report a
+    # failure that is not a defect.  Rebuild the post source exactly as the
+    # compositor did -- same decoded-frame selection, same YUV cover/crop -- and
+    # compare frame by frame through the recorded mapping.
+    pw, ph = probe_size(PS["path"])
+    pstart = int(PS["start"])
+    pmap = [int(v) for v in PS["mapping"]]
+    r0 = max(0, pstart - 1)                      # one frame early, for the cut check
+    pY, pU, pV = read_yuv420_range(PS["path"], pw, ph, r0, pmap[-1] + 1 + (pstart - r0))
+    pY, pU, pV = cover_into_raster(pY, pU, pV, pw, ph)
+    off = pstart - r0
+    fY, fU, fV = read_yuv420_range(FINAL, W, H, C, len(pmap))
+    assert len(fY) == len(pmap), f"final POST has {len(fY)} frames, mapping has {len(pmap)}"
+    yps, cps, maxd = [], [], []
+    for j in range(len(pmap)):
+        i = off + pmap[j]
+        yps.append(psnr(pY[i], fY[j]))
+        cps.append(psnr(np.concatenate([pU[i].ravel(), pV[i].ravel()]),
+                        np.concatenate([fU[j].ravel(), fV[j].ravel()])))
+        maxd.append(float(max(np.abs(pY[i].astype(np.int16) - fY[j].astype(np.int16)).max(),
+                              np.abs(pU[i].astype(np.int16) - fU[j].astype(np.int16)).max(),
+                              np.abs(pV[i].astype(np.int16) - fV[j].astype(np.int16)).max())))
+    rep["post_section"] = {"source": PS["path"], "source_start": pstart,
+                           "source_fps": PS.get("fps"),
+                           "frames_checked": len(yps),
+                           "distinct_source_frames": len(set(pmap)),
+                           "duplicated_output_frames": len(pmap) - len(set(pmap)),
+                           "psnr_luma_min": round(min(yps), 2),
+                           "psnr_luma_mean": round(float(np.mean(yps)), 2),
+                           "psnr_chroma_min": round(min(cps), 2),
+                           "max_abs_diff": max(maxd),
+                           "note": "final POST vs the replaced post source, rebuilt in YUV "
+                                   "exactly as compose_splice_yuv.py did"}
+    # The cut must land on the recorded source frame, not on a neighbour: a
+    # one-frame slip here is invisible in a PSNR average but shifts the whole
+    # POST segment against the copied audio.
+    i0 = off + pmap[0]
+    cand = {"mapped": i0}
+    if i0 - 1 >= 0:
+        cand["source_prev"] = i0 - 1
+    if i0 + 1 < len(pY):
+        cand["source_next"] = i0 + 1
+    bnd = {k: round(psnr(pY[i], fY[0]), 2) for k, i in cand.items()}
+    rep["post_boundary"] = {"output_frame": C, "source_frame": pstart + pmap[0],
+                            "psnr_luma": bnd,
+                            "mapped_is_best": bnd["mapped"] >= max(bnd.values())}
+    print(f"POST (replaced source) luma PSNR min={min(yps):.2f} mean={np.mean(yps):.2f} "
+          f"chroma min={min(cps):.2f} maxdiff={max(maxd):.0f}; "
+          f"cut f{C} -> source {pstart + pmap[0]}: {bnd}")
+else:
+    psnr_, maxd = [], []
+    for k in range(C, N):
+        a = reel[k].astype(np.float32)
+        b = final[k].astype(np.float32)
+        mse = float(((a - b) ** 2).mean())
+        psnr_.append(99.0 if mse < 1e-9 else 10 * np.log10(255.0 * 255.0 / mse))
+        maxd.append(float(np.abs(a - b).max()))
+    rep["post_section"] = {"frames_checked": len(psnr_),
+                           "psnr_min": round(min(psnr_), 2) if psnr_ else None,
+                           "psnr_mean": round(float(np.mean(psnr_)), 2) if psnr_ else None,
+                           "max_abs_diff": max(maxd) if maxd else None}
+    print(f"POST PSNR min={min(psnr_):.2f} mean={np.mean(psnr_):.2f} maxdiff={max(maxd):.0f}")
 
 # ---- 5. action phase -------------------------------------------------
 # Compare the reel's PRE motion signature against the MOTION SIGNATURE OF THE
@@ -290,12 +409,27 @@ if gm.sum():
 # ---- 13. audio ----
 am_f, am_r = audio_md5(FINAL), audio_md5(REEL)
 rep["audio"] = {"final_md5": am_f, "reel_md5": am_r, "identical": am_f == am_r}
+if not SAME_LEN:
+    # The compositor copies the reel's audio verbatim, so a shorter picture
+    # leaves the audio overhanging the end.  That is a reportable condition,
+    # not a pass: the audio has to be retimed separately.
+    rep["audio"]["picture_shorter_than_audio_frames"] = pr["frames"] - NOUT
+    rep["audio"]["warning"] = (
+        f"output picture is {pr['frames'] - NOUT} frames shorter than the copied "
+        f"reel audio; retime the audio before delivering")
 print(f"audio md5 final={am_f} reel={am_r} identical={am_f == am_r}")
+if not SAME_LEN:
+    print(f"WARNING: {rep['audio']['warning']}")
 
 # ---- 14. side-by-side video + key frames ----
 side = f"{OUT}/对比视频_原视频_vs_成片.mp4"
+# When the output is shorter than the reel, trim the reel to the same frame
+# count first: hstack would otherwise keep running on the left input alone and
+# freeze the right column on its last frame.
+left = (f"[0:v]trim=end_frame={NOUT},setpts=PTS-STARTPTS,scale=540:960[left]"
+        if not SAME_LEN else "[0:v]scale=540:960[left]")
 subprocess.run([FFMPEG, "-y", "-i", REEL, "-i", FINAL,
-                "-filter_complex", "[0:v]scale=540:960[left];[1:v]scale=540:960[right];"
+                "-filter_complex", f"{left};[1:v]scale=540:960[right];"
                                    "[left][right]hstack=inputs=2[v]",
                 "-map", "[v]", "-map", "1:a:0", "-c:v", "libx264", "-preset", "medium",
                 "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", side],
