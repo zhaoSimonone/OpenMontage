@@ -66,6 +66,9 @@ service_account*.json
 # Stray media downloads (test/scratch clips left in repo root)
 pexels_video_*.mp4
 
+# Stray raw audio dumps (ffmpeg scratch output left in repo root, e.g. out.pcm)
+*.pcm
+
 # Scratch/debug scripts
 scratch/
 
