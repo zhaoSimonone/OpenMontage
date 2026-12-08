@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Minimal ffprobe-compatible shim backed by an MP4/MOV box parser.
+
+Supports only the invocations used by the video-sticker-cover-720p scripts:
+    ffprobe -v error -show_entries <spec> -of json <file>
+It always emits the full field set (codec_type, codec_name, width, height,
+duration, avg_frame_rate, nb_frames) plus format.duration, which is a superset
+of every requested spec.
+"""
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+CODEC_NAMES = {
+    "avc1": "h264", "avc3": "h264", "avc4": "h264",
+    "hev1": "hevc", "hvc1": "hevc",
+    "vp08": "vp8", "vp09": "vp9", "av01": "av1",
+    "mp4v": "mpeg4", "mjpg": "mjpeg",
+    "mp4a": "aac", "ac-3": "ac3", "ec-3": "eac3", "alac": "alac",
+    "Opus": "opus", ".mp3": "mp3", "sowt": "pcm_s16le",
+    "twos": "pcm_s16be", "raw ": "rawvideo", "apch": "prores",
+}
+
+
+def iter_boxes(data: bytes, start: int, end: int):
+    offset = start
+    while offset + 8 <= end:
+        size = struct.unpack(">I", data[offset:offset + 4])[0]
+        kind = data[offset + 4:offset + 8].decode("latin-1")
+        header = 8
+        if size == 1:
+            if offset + 16 > end:
+                return
+            size = struct.unpack(">Q", data[offset + 8:offset + 16])[0]
+            header = 16
+        elif size == 0:
+            size = end - offset
+        if size < header or offset + size > end:
+            return
+        yield kind, offset + header, offset + size
+        offset += size
+
+
+def find_box(data: bytes, path: list[str], start: int = 0, end: int | None = None):
+    end = len(data) if end is None else end
+    head, rest = path[0], path[1:]
+    for kind, body, box_end in iter_boxes(data, start, end):
+        if kind != head:
+            continue
+        if not rest:
+            return body, box_end
+        found = find_box(data, rest, body, box_end)
+        if found:
+            return found
+    return None
+
+
+def read_full(data: bytes, offset: int):
+    version = data[offset]
+    flags = struct.unpack(">I", b"\x00" + data[offset + 1:offset + 4])[0]
+    return version, flags
+
+
+def read_mdhd(data: bytes, offset: int):
+    version, _ = read_full(data, offset)
+    if version == 1:
+        timescale = struct.unpack(">I", data[offset + 20:offset + 24])[0]
+        duration = struct.unpack(">Q", data[offset + 24:offset + 32])[0]
+    else:
+        timescale = struct.unpack(">I", data[offset + 12:offset + 16])[0]
+        duration = struct.unpack(">I", data[offset + 16:offset + 20])[0]
+    return timescale, duration
+
+
+def parse_stsd(data: bytes, offset: int):
+    """Return (fourcc, width, height) for the first sample entry."""
+    version, _ = read_full(data, offset)
+    entry_count = struct.unpack(">I", data[offset + 4:offset + 8])[0]
+    cursor = offset + 8
+    if entry_count == 0:
+        return None, 0, 0
+    size = struct.unpack(">I", data[cursor:cursor + 4])[0]
+    fourcc = data[cursor + 4:cursor + 8].decode("latin-1").strip()
+    width = height = 0
+    # VisualSampleEntry: width at entry+24, height at entry+26 (entry = after size+fourcc).
+    if size >= 78 and cursor + 8 + 28 <= len(data):
+        width = struct.unpack(">H", data[cursor + 8 + 24:cursor + 8 + 26])[0]
+        height = struct.unpack(">H", data[cursor + 8 + 26:cursor + 8 + 28])[0]
+    return fourcc, width, height
+
+
+def parse_stsz(data: bytes, offset: int):
+    version, _ = read_full(data, offset)
+    if version == 0:
+        sample_size = struct.unpack(">I", data[offset + 4:offset + 8])[0]
+        count = struct.unpack(">I", data[offset + 8:offset + 12])[0]
+    else:
+        count = struct.unpack(">I", data[offset + 8:offset + 12])[0]
+    return count
+
+
+def parse_stts(data: bytes, offset: int):
+    version, _ = read_full(data, offset)
+    entry_count = struct.unpack(">I", data[offset + 4:offset + 8])[0]
+    cursor = offset + 8
+    total = 0
+    deltas = []
+    for _ in range(entry_count):
+        count, delta = struct.unpack(">II", data[cursor:cursor + 8])
+        total += count
+        deltas.append((count, delta))
+        cursor += 8
+    return total, deltas
+
+
+def parse_trak(data: bytes, start: int, end: int):
+    mdhd = find_box(data, ["mdia", "mdhd"], start, end)
+    if not mdhd:
+        return None
+    timescale, duration = read_mdhd(data, mdhd[0])
+
+    hdlr = find_box(data, ["mdia", "hdlr"], start, end)
+    handler = "unkn"
+    if hdlr:
+        handler = data[hdlr[0] + 8:hdlr[0] + 12].decode("latin-1")
+
+    stsd = find_box(data, ["mdia", "minf", "stbl", "stsd"], start, end)
+    fourcc, width, height = (None, 0, 0)
+    if stsd:
+        fourcc, width, height = parse_stsd(data, stsd[0])
+
+    stsz = find_box(data, ["mdia", "minf", "stbl", "stsz"], start, end)
+    samples = parse_stsz(data, stsz[0]) if stsz else 0
+
+    stts = find_box(data, ["mdia", "minf", "stbl", "stts"], start, end)
+    frame_count = 0
+    deltas: list[tuple[int, int]] = []
+    if stts:
+        frame_count, deltas = parse_stts(data, stts[0])
+
+    codec_type = {"vide": "video", "soun": "audio", "subt": "subtitle",
+                  "text": "subtitle", "sbtl": "subtitle"}.get(handler, handler)
+    codec_name = CODEC_NAMES.get(fourcc or "", fourcc or "unknown")
+
+    stream_duration = duration / timescale if timescale else 0.0
+    nb_frames = samples if codec_type == "video" else frame_count
+
+    avg_frame_rate = "0/0"
+    if codec_type == "video" and nb_frames and stream_duration > 0:
+        rate = nb_frames / stream_duration
+        rounded = round(rate)
+        if rounded > 0 and abs(rate - rounded) < 0.01:
+            avg_frame_rate = f"{rounded}/1"
+        else:
+            avg_frame_rate = f"{nb_frames}/{int(round(stream_duration * 1000))}"
+
+    return {
+        "codec_type": codec_type,
+        "codec_name": codec_name,
+        "width": width,
+        "height": height,
+        "duration": f"{stream_duration:.6f}" if stream_duration else "N/A",
+        "avg_frame_rate": avg_frame_rate,
+        "nb_frames": str(nb_frames),
+        "timescale": timescale,
+        "stts_deltas": deltas[:8],
+    }
+
+
+def probe(path: Path) -> dict:
+    data = path.read_bytes()
+    moov = find_box(data, ["moov"])
+    if not moov:
+        raise SystemExit("ffprobe-shim: no moov box found (not an MP4/MOV file)")
+    moov_start, moov_end = moov
+
+    mvhd = find_box(data, ["mvhd"], moov_start, moov_end)
+    format_duration = 0.0
+    if mvhd:
+        version, _ = read_full(data, mvhd[0])
+        if version == 1:
+            timescale = struct.unpack(">I", data[mvhd[0] + 20:mvhd[0] + 24])[0]
+            duration = struct.unpack(">Q", data[mvhd[0] + 24:mvhd[0] + 32])[0]
+        else:
+            timescale = struct.unpack(">I", data[mvhd[0] + 12:mvhd[0] + 16])[0]
+            duration = struct.unpack(">I", data[mvhd[0] + 16:mvhd[0] + 20])[0]
+        format_duration = duration / timescale if timescale else 0.0
+
+    streams = []
+    for kind, body, box_end in iter_boxes(data, moov_start, moov_end):
+        if kind != "trak":
+            continue
+        parsed = parse_trak(data, body, box_end)
+        if parsed:
+            parsed["index"] = len(streams)
+            streams.append(parsed)
+
+    return {
+        "streams": streams,
+        "format": {"duration": f"{format_duration:.6f}" if format_duration else "N/A"},
+    }
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    path = None
+    index = 0
+    value_options = {"-show_entries", "-of", "-v", "-loglevel", "-print_format",
+                     "-select_streams", "-count_frames", "-sexagesimal"}
+    while index < len(args):
+        arg = args[index]
+        if arg in value_options:
+            index += 2
+            continue
+        if arg.startswith("-"):
+            index += 1
+            continue
+        path = arg
+        break
+    if path is None:
+        raise SystemExit("ffprobe-shim: no input file given")
+    result = probe(Path(path))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

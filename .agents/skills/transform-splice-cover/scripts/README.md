@@ -10,6 +10,8 @@
 | `extract_overlay_layers_v2.py` | **v2 提取器**：静态层时间窗、白字+黑描边标题、彩色贴纸、不透明矩形贴图、白色动态倒计时 |
 | `compose_splice.py` | 前段映射 + 贴图合成 + 后段拼接 + 单次编码（同时输出无贴图版） |
 | `compose_splice_yuv.py` | **YUV 域合成器**：后段逐字保真（见下面「坑 9」「坑 10」） |
+| `compose_overlay_yuv.py` | **YUV 域贴图叠加器**：把 RGBA 贴图叠到背景视频上，色度按 4:2:0 栅格精确重叠平均（SKILL §6.12） |
+| `repair_overlay_contour.py` | **贴图轮廓完整性修复**：回收被背景泛洪漏掉的部件（SKILL §4.8） |
 | `verify_splice.py` | 全帧验收：容器一致性、后段 PSNR、保护区零改动、贴图稳定性、文字卫生、复原残差、字形保真度、音频 MD5、左右对比视频 |
 
 依赖：`python3` + `opencv-python` + `numpy`，以及 `ffmpeg` / `ffprobe`。
@@ -126,6 +128,51 @@ V1_MAP=$ROOT/layers/phase_map.json python3 $S/compose_splice_yuv.py ...
     统一提速，或用 `V1_MAP` 分段相位对齐。相位对齐的判据是 motion signature 最佳相关从大 lag
     收敛到 lag≈0（本项目实测 lag 74→3、相关 0.34→0.344）。任何方案都必须保持帧复制、单调映射，
     并在报告里写明局部速度区间与哪些段落被加速/放缓。
+
+### 把 RGBA 贴图叠到背景视频上 —— 用 `compose_overlay_yuv.py`
+
+```bash
+python3 $S/compose_overlay_yuv.py \
+    --bg <背景视频.mp4> --sticker <贴图RGBA.png> \
+    --src-wh 1008 1792 --native-box 0 815 957 1792 \
+    --out-wh 1088 1920 --fps 24 --from 0 --to 114 \
+    --out <成片_无音.mp4> --baseline <无贴图基线.mp4> \
+    --audio <已校验音轨源.mp4>
+```
+- `--native-box` 是贴图在**源画幅**里的裁剪框；落位按整帧比例映射（源画幅 → 输出画幅）自动算。
+- `--from/--to` 是贴图出现/消失的帧区间（半开区间）。
+- `--baseline` 会同时产出同管线的**无贴图基线**，用于验收「背景零污染」
+  （含贴图版与基线的背景区逐像素指标必须一致）。
+
+### 贴图缺部件（腿/脚不见了）—— 用 `repair_overlay_contour.py`
+
+```bash
+python3 $S/repair_overlay_contour.py \
+    --median layers/median.npy --stable layers/stable.npy \
+    --trange layers/trange.npy --bg qa/bg_flood.png \
+    --core qa/sticker_core2.png --out qa/sticker_core3.png \
+    --judge-map qa/judge_map.png
+```
+- 定向回收「稳定却被判背景」的泄漏块（面积 ≥300、距主体 ≤3px、触及画面边框）。
+- `--judge-map` 输出的判据地图是**定位问题最快的手段**：
+  红 = 稳定却被判背景（漏进来的部件），绿 = 正常，橙 = 被时域极差误伤，灰 = 真的在动，黑 = 已在 core 内。
+- 回收后**必须按新 core 的 bbox 重算裁剪框**（脚本会打印建议值），并逐块 4× 目视核对。
+
+21. **不要只保留最大连通域** —— 静态插画里与主体断开的部件（实测精灵的靴子 `comp406` area=3994）
+    会被整块丢掉。正确做法是「最大连通域 + 按 SKILL §4.8.3 定向回收断块」。
+22. **背景泛洪会从画面边框漏进被裁断的贴图** —— 立绘在画面底边被裁断时，
+    泛洪从边框灌入直接漏进靴子内部，把它判成背景（采样点 `stable=1, R=8` 却 `bg=255`）。
+    识别法是判据地图：红色区域会**恰好描出丢失部件的轮廓**。
+23. **不要用全局形态学闭运算来连接断开的部件** —— 7×7 闭运算会让**整圈**轮廓外扩约 3px，
+    产生一圈自身颜色的晕圈（实测外扩 27 662 px，远超真正需要桥接的量）。
+24. **uint8 下 `1 - mask` 会溢出** —— `1 - uint8(255) = 2` 而非 0，带外全部被判透明。
+    一律写 `core = (cv2.imread(...) > 0).astype(np.uint8)`。
+25. **色度块边界必须按画布栅格算，不能按贴图自身宽高算** —— 贴图宽高常为奇数（999×1047），
+    直接切色度平面会广播不上：`ValueError: operands could not be broadcast (523,499) (524,500)`。
+    正确切片：行 `oy//2 … (oy+nh+1)//2`、列 `ox//2 … (ox+nw+1)//2`。
+26. **贴图叠背景绝不能走 RGB 往返** —— `YUV→RGB→YUV` 一圈会让背景色度被降采样两次、
+    贴图细部被背景色「吃掉」，看起来像贴图不完整。实测背景区 \|ΔU\| 从 0.427 降到 0.151、
+    贴图本体色度偏差 mean 从 2.24 降到 0.63。详见 SKILL §6.12。
 
 ## 输出目录约定
 

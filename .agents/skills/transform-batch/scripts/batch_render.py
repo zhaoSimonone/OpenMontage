@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""批量渲染调度：只执行已批准的 spec，机械步骤可续跑、每步留日志与命令记录。
+
+spec 由 agent 依据分析结果 + 人工确认写入 job.json（见 SKILL.md「spec 契约」）。
+未批准（spec.approved != true）的任务一律拒绝执行。
+
+内置配方:
+  * splice_plain —— 无贴图的拼接（类型 1/2），参数全部来自 spec；
+  * spec.steps   —— 贴图链 / 贴图还原链等需要人工测量参数的步骤，由 agent 写成显式命令；
+  * censor       —— palmier-pro 遮挡（圣光 / 精确矩形遮挡 / GIF 贴图 / LaMa 去水印），按 spec.censor 参数化。
+
+用法:
+  $VPY batch_render.py --root <root>                 # 渲染所有已批准任务
+  $VPY batch_render.py --root <root> --job <slug>
+  $VPY batch_render.py --root <root> --dry-run       # 只打印将要执行的命令
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from om_batch_common import (  # noqa: E402
+    VPY,
+    env_with_ffmpeg,
+    is_skipped,
+    iter_all_jobs,
+    iter_jobs,
+    job_dir,
+    save_job,
+    skip_reason,
+    write_queue,
+)
+
+HERE = Path(__file__).resolve().parent
+PALMIER_SKILLS = Path("/Users/macbook/Desktop/dev/code/palmier-pro/.agents/skills")
+
+CENSOR_SCRIPTS = {
+    "video-holy-light-censor": PALMIER_SKILLS / "video-holy-light-censor/scripts/blur_censor.py",
+    "video-exact-sticker-cover": PALMIER_SKILLS / "video-exact-sticker-cover/scripts/apply_exact_sticker_cover.py",
+    "video-overlay-censor": PALMIER_SKILLS / "video-overlay-censor/scripts/apply_overlay.py",
+    "video-local-lama-inpaint": PALMIER_SKILLS / "video-local-lama-inpaint/scripts/lama_remove_overlay.py",
+}
+
+
+def step_done(job: dict, step_id: str, outputs: list[Path]) -> bool:
+    for s in job.get("steps", []):
+        if s["id"] == step_id and s.get("status") == "done":
+            return all(Path(o).exists() for o in outputs)
+    return False
+
+
+def record(job: dict, step: dict) -> None:
+    steps = [s for s in job.get("steps", []) if s["id"] != step["id"]]
+    steps.append(step)
+    job["steps"] = sorted(steps, key=lambda s: s.get("started_at", ""))
+
+
+def run_step(job: dict, jdir: Path, step_id: str, cmd: list[str], outputs: list[Path],
+             dry_run: bool, force: bool, extra_env: dict | None = None) -> bool:
+    outputs = [Path(o) for o in outputs]
+    if not force and step_done(job, step_id, outputs):
+        print(f"   [skip] {step_id}（已完成）")
+        return True
+    if any(o.exists() for o in outputs) and not force:
+        print(f"   [skip] {step_id}（产物已存在，未加 --force 不覆盖）: {outputs[0]}")
+        return True
+    print(f"   [run ] {step_id}: {shlex.join(cmd[:6])} …")
+    if dry_run:
+        return True
+    log = jdir / "logs" / f"{step_id}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    started = time.strftime("%Y-%m-%dT%H:%M:%S")
+    env = {**env_with_ffmpeg(), **(extra_env or {})}
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=str(jdir))
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(f"\n$ {shlex.join(cmd)}\n[rc={p.returncode}] {started}\n")
+        fh.write(p.stdout[-20000:] + "\n" + p.stderr[-20000:] + "\n")
+    ok = p.returncode == 0 and all(o.exists() for o in outputs)
+    record(job, {
+        "id": step_id,
+        "cmd": cmd,
+        "env": dict(extra_env or {}),
+        "status": "done" if ok else "failed",
+        "rc": p.returncode,
+        "outputs": [str(o) for o in outputs],
+        "log": str(log),
+        "started_at": started,
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    if not ok:
+        print(f"   [FAIL] {step_id} rc={p.returncode}，日志 {log}")
+        if p.stderr.strip():
+            print("        " + p.stderr.strip().splitlines()[-1][:300])
+    return ok
+
+
+def build_censor_cmd(entry: dict, src: Path, out: Path) -> list[str]:
+    skill = entry["skill"]
+    script = CENSOR_SCRIPTS.get(skill)
+    if script is None or not script.exists():
+        raise ValueError(f"未知或缺失的遮挡技能: {skill}（{script}）")
+    a = entry.get("args", {})
+    cmd = [VPY, str(script), "--input" if skill != "video-local-lama-inpaint" else "--source", str(src)]
+    if skill == "video-holy-light-censor":
+        cmd += ["--output", str(out)]
+        for k in ("start", "end", "blur", "core", "smooth", "offset", "band", "search-radius",
+                  "track-pad", "zone-width", "zone-height", "reference-frame", "min-area",
+                  "hue", "sat", "val", "sigma-min", "sigma-max", "plateau", "milk",
+                  "holy-size", "holy-lobes", "sticker-text", "glow", "glow-scale", "audio"):
+            if k in a:
+                cmd += [f"--{k}", str(a[k])]
+        for s in a.get("seed", []):
+            cmd += ["--seed", str(s)]
+        for r in a.get("region", []):
+            cmd += ["--region", str(r)]
+        for seg in a.get("segment", []):
+            cmd += ["--segment", str(seg)]
+        if a.get("track_file"):
+            cmd += ["--track-file", str(a["track_file"])]
+        if a.get("sticker_style"):
+            cmd += ["--sticker-style"]
+        if a.get("sticker_compact"):
+            cmd += ["--sticker-compact"]
+        if a.get("sticker_look"):
+            cmd += ["--sticker-look", str(a["sticker_look"])]
+        if a.get("audio"):
+            cmd += ["--audio", str(a["audio"])]
+    elif skill == "video-exact-sticker-cover":
+        cmd += ["--output", str(out)]
+        for r in a.get("rect", []):
+            cmd += ["--rect", str(r)]
+        for k in ("start", "end", "color", "audio"):
+            if k in a:
+                cmd += [f"--{k}", str(a[k])]
+    elif skill == "video-overlay-censor":
+        cmd += ["--output", str(out)]
+        if a.get("overlay"):
+            cmd += ["--overlay", str(a["overlay"])]
+        for k in ("start", "end", "width", "height", "x", "y", "keyframes", "smoothing-sigma", "audio"):
+            if k in a:
+                cmd += [f"--{k}", str(a[k])]
+        if a.get("remove_edge_white"):
+            cmd += ["--remove-edge-white"]
+    elif skill == "video-local-lama-inpaint":
+        cmd += ["--output", str(out)]
+        for m in a.get("mask", []):
+            cmd += ["--mask", str(m)]
+        for k in ("lama-model", "device", "pad", "detail-sigma", "detail-gain", "crf", "preset"):
+            if k in a:
+                cmd += [f"--{k}", str(a[k])]
+    return cmd
+
+
+def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
+    spec = job.get("spec")
+    if not spec or spec.get("approved") is not True:
+        print(f"== {job['job_id']}: 未批准（spec.approved != true），跳过")
+        return False
+    jdir = job_dir(root, job["job_id"])
+    outdir = jdir / "out"
+    outdir.mkdir(parents=True, exist_ok=True)
+    print(f"== {job['job_id']}（类型 {spec.get('task_type')} / {spec.get('variant')}）")
+    job["status"] = "rendering"
+    save_job(root, job)
+
+    current: Path | None = None
+    ok = True
+
+    # 1) 内置拼接配方
+    if spec.get("recipe") == "splice_plain":
+        out = outdir / spec.get("output_name", "final.mp4")
+        report = outdir / (out.stem + ".report.json")
+        cmd = [
+            VPY, str(HERE / "splice_plain.py"),
+            "--base", spec["base"], "--cut", str(spec["cut_frame"]),
+            "--a", spec["front"]["source"], "--a-start", str(spec["front"].get("start", 0)),
+            "--b", spec["back"]["source"], "--b-start", str(spec["back"].get("start", 0)),
+            "--out", str(out), "--report", str(report),
+            "--crf", str(spec.get("crf", 16)), "--preset", spec.get("preset", "slow"),
+        ]
+        ok = run_step(job, jdir, "splice_plain", cmd, [out, report], dry_run, force)
+        current = out
+    # 2) 显式步骤（贴图链 / 贴图还原链 / 其他）
+    for st in spec.get("steps", []):
+        cmd = [str(c) for c in st["cmd"]]
+        outs = [Path(o) if Path(o).is_absolute() else (jdir / o) for o in st.get("outputs", [])]
+        step_ok = run_step(job, jdir, st["id"], cmd, outs, dry_run, force, st.get("env"))
+        ok = ok and step_ok
+        if outs and step_ok:
+            current = outs[0]
+    # 显式指定成片（步骤链的最后一个产物可能是验收报告，不是视频）
+    fo = spec.get("final_output")
+    if fo:
+        current = Path(fo) if Path(fo).is_absolute() else (jdir / fo)
+
+    # 3) 遮挡链（palmier-pro）
+    for i, entry in enumerate(spec.get("censor", []), 1):
+        if current is None:
+            print("   [FAIL] 遮挡步骤没有上游产物")
+            ok = False
+            break
+        out = outdir / f"{Path(current).stem}_{entry.get('suffix', entry['skill'].replace('video-', ''))}.mp4"
+        try:
+            cmd = build_censor_cmd(entry, current, out)
+        except ValueError as e:
+            print(f"   [FAIL] {e}")
+            ok = False
+            break
+        step_ok = run_step(job, jdir, f"censor{i}_{entry['skill']}", cmd, [out], dry_run, force)
+        ok = ok and step_ok
+        if step_ok:
+            current = out
+
+    # 4) 对比视频（左 = 原视频，右 = 成片）——每个任务的固定交付物
+    compare_out: Path | None = None
+    if current is not None and spec.get("compare", True) and spec.get("base"):
+        compare_out = outdir / f"{Path(current).stem}_对比.mp4"
+        cmd = [VPY, str(HERE / "batch_compare.py"),
+               "--base", str(spec["base"]), "--final", str(current), "--out", str(compare_out)]
+        # 成片比基准短或音轨已重定时时，计划用 compare_pair_to=final 让对比视频跟成片走；
+        # 不写这个字段就是原来的行为（帧数/音轨跟基准）。
+        if spec.get("compare_pair_to") == "final":
+            cmd += ["--pair-to", "final"]
+        step_ok = run_step(job, jdir, "compare", cmd, [compare_out], dry_run, force)
+        ok = ok and step_ok
+        if step_ok:
+            job["compare"] = str(compare_out)
+        else:
+            compare_out = None
+
+    if current and current.exists():
+        job["outputs"] = sorted({*(job.get("outputs") or []), str(current)})
+        job["final"] = str(current)
+        # 可选：按命名约定交付到素材文件夹（绝不覆盖已有文件）
+        # 验收闸：任何步骤失败（ok=False）都不交付——成片文件存在不等于验收通过，
+        # 曾经因为只判断文件存在而把「音画偏移 + 丢帧」的缺陷成片交付出去。
+        if spec.get("deliver_to_source") and not ok:
+            print("   [hold] 有步骤未通过（见 logs/ 与 steps[].status），本次不交付到素材文件夹")
+        elif spec.get("deliver_to_source"):
+            dest_dir = Path(spec["deliver_to_source"])
+            for src, name in ((current, spec.get("deliver_name", current.name)),
+                              (compare_out, spec.get("compare_deliver_name")
+                               or f"{Path(current).stem}_对比.mp4")):
+                if src is None:
+                    continue
+                dest = dest_dir / name
+                if dest.exists():
+                    print(f"   [warn] 交付目标已存在，不覆盖: {dest}")
+                elif not dry_run:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dest)
+                    job.setdefault("delivered", [])
+                    if isinstance(job["delivered"], str):
+                        job["delivered"] = [job["delivered"]]
+                    job["delivered"].append(str(dest))
+                    print(f"   [交付] {dest}")
+    job["status"] = "rendered" if ok else "blocked"
+    if not ok:
+        job.setdefault("needs_confirm", []).append("渲染失败：见 logs/ 与 steps[].status")
+    save_job(root, job)
+    return ok
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", required=True, type=Path)
+    ap.add_argument("--job", action="append", default=[])
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="重跑已完成步骤并覆盖产物")
+    args = ap.parse_args()
+    root = args.root.expanduser().resolve()
+
+    jobs = iter_jobs(root)
+    if args.job:
+        all_jobs = {j["job_id"]: j for j in iter_all_jobs(root)}
+        for jid in args.job:
+            j = all_jobs.get(jid)
+            if j is None:
+                print(f"!! 未知任务: {jid}", file=sys.stderr)
+            elif is_skipped(j):
+                print(f"!! {jid} 已跳过（{skip_reason(j)}），不渲染；"
+                      f"要恢复先跑 batch_skip.py --root {root} --job {jid} --undo", file=sys.stderr)
+        jobs = [j for j in jobs if j["job_id"] in args.job]
+    approved = [j for j in jobs if (j.get("spec") or {}).get("approved") is True]
+    # 素材文件夹没了（被改名/移走）就绝不渲染：交付会写进不存在的目录
+    blocked = []
+    for j in approved:
+        if j.get("folder_missing") or not Path(j.get("folder", "")).is_dir():
+            print(f"!! {j['job_id']}: 素材文件夹不存在（{j.get('folder')}），拒绝渲染。"
+                  f"请先确认是否已改名，或用 batch_skip.py 标记跳过。", file=sys.stderr)
+            blocked.append(j["job_id"])
+    approved = [j for j in approved if j["job_id"] not in blocked]
+    if not approved:
+        print("没有已批准的任务（需要先写 spec 并把 approved 设为 true）")
+        return 1 if blocked else 0
+    results = {j["job_id"]: render_job(root, j, args.dry_run, args.force) for j in approved}
+    write_queue(root)
+    bad = [k for k, v in results.items() if not v]
+    print(f"完成 {len(results) - len(bad)}/{len(results)}" + (f"，失败: {bad}" if bad else ""))
+    return 1 if (bad or blocked) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

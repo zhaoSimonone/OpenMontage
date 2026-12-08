@@ -45,8 +45,10 @@ This is a first-class workflow in OpenMontage.
 - **Source-footage request:** "edit this footage" / "cut this into clips" -> use `source_media_review` and the appropriate footage-led pipeline
 - **WeChat Channels / 视频号 request:** user provides cooking or lifestyle clips and wants 文案 + 配音 + 9:16 成片 + 封面 -> `pipeline_defs/wechat-channels.yaml` (crop-aware cover kit in `styles/wechat-channels-cover/`)
 - **Transform-splice request:** 「用视频1替换视频2的变装前段并锁定换装卡点」/ 变装前后状态分离与拼接 / 按画面状态把视频精确切分 —— pure-edit, no generation -> use `.agents/skills/transform-split/SKILL.md` (frame-exact cut-point lock + splice; 分析帧仅限检视，成片组装必须单趟 filter_complex 或无损 PNG，见其教训 8)
+- **Batch transform request:** 一个「成片」目录里有多条变装任务要批量处理（"批量 / 流水线 / 队列 / 一批视频 / 提效"）-> use `.agents/skills/transform-batch/SKILL.md`（scan → analyze → 一张审批总表 → render → 遮挡 → 验收卡；机械段脚本化，切点/贴图/冲突由人一次确认；绝不自动重命名 `done-`）
 - **Glitch-frame repair request:** "remove the leaked frames where hair/outfit doesn't match" (变装漏帧, e.g. 几帧白色头发+黑色上衣的人物) -> use `skills/creative/glitch-frame-removal.md` (frame-exact removal + 0.2s white-flash transition)
 - **Seedance identity-edit request:** 「把视频里的人脸和发型换成参考图，动作服装不要变」 / face+hair swap on an existing clip via Seedance -> use `.agents/skills/seedance-identity-edit/SKILL.md` (one-shot video+image bind; not pixel-exact CapCut)
+- **Sticker-restore + audio-swap request:** 「把原片的贴图和文字补回生成视频」/「换成原声」「尾段没声音」「贴图边缘有残留阴影/灰块/锯齿」—— 生成视频整条作底板 + 原声整体替换 + 烧录贴图还原（**不拼接前后段**）-> use `.agents/skills/video-sticker-restore/SKILL.md` (抠像双判据：颜色差异 AND 时间静止；边缘用纯前景色；鼓点锚点换声 + 尾段等功率交叉淡化补声；交付含 PSNR/尾段音频验收)
 
 If a model misses this distinction, it will often fall back to plain search + guesswork. That is incorrect for OpenMontage.
 
