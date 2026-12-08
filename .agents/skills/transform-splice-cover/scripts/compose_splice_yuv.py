@@ -50,8 +50,14 @@ os.makedirs(QA, exist_ok=True)
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 
 geom = json.load(open(f"{LAY}/overlay_geom.json"))
-dm = json.load(open(f"{LAY}/digit_meta.json"))
 C = geom["C"]
+# A clip with no burned-in countdown has no digit layer at all; the extractor
+# then writes no digit_meta.json.  Requiring the file forced a fake one to be
+# written by hand (with C entries that must match this clip's C), which is a
+# silent way to composite somebody else's digits.  Default to "no digits".
+dig_meta_path = f"{LAY}/digit_meta.json"
+dm = (json.load(open(dig_meta_path)) if os.path.exists(dig_meta_path)
+      else {"boxes": [None] * C, "present": [False] * C})
 W, H, FPS = geom["W"], geom["H"], geom["FPS"]
 
 PLATES = geom.get("PLATES")

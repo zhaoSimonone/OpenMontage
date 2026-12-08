@@ -33,7 +33,12 @@ os.makedirs(QA, exist_ok=True)
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 
 geom = json.load(open(f"{LAY}/overlay_geom.json"))
-dm = json.load(open(f"{LAY}/digit_meta.json"))
+# a clip with no burned-in countdown has no digit layer: the extractor writes
+# no digit_meta.json.  Default to "no digits" instead of failing (or, worse,
+# reading a hand-written file whose C belongs to a different clip).
+dig_meta_path = f"{LAY}/digit_meta.json"
+dm = (json.load(open(dig_meta_path)) if os.path.exists(dig_meta_path)
+      else {"boxes": [None] * geom["C"], "present": [False] * geom["C"]})
 bm = json.load(open(f"{QA}/build_meta.json"))
 pz = json.load(open(f"{QA}/protection_zone.json")) if os.path.exists(f"{QA}/protection_zone.json") else {}
 C = geom["C"]
@@ -99,6 +104,13 @@ CB, FB, SB = (geom.get("CLUSTER_BBOX"), geom.get("TITLE_FILL_BBOX"),
 
 # v2 writes an ordered plate manifest; use it when present so the checks
 # follow exactly the layers that were actually composited.
+# Which layers are TEXT?  Section 4/4.6 measures glyph fidelity, so the mask
+# has to be the text layer -- not every alpha pixel.  Name the plates explicitly
+# in overlay_geom.json when the text is not called "title*" (e.g. a logo set).
+TEXT_NAMES = geom.get("TEXT_PLATES") or ["title"]
+def is_text(nm):
+    return any(nm == t or nm.startswith(t) for t in TEXT_NAMES)
+
 PLATES = geom.get("PLATES")
 if PLATES is not None:
     plate_imgs = []
@@ -107,7 +119,7 @@ if PLATES is not None:
         plate_imgs.append((im, p["bbox"], p["name"],
                            p.get("from", 0), p.get("to", 10 ** 9)))
     CB = next((p[1] for p in plate_imgs if p[2] == "cluster"), CB)
-    FB = next((p[1] for p in plate_imgs if p[2].startswith("title")), FB)
+    FB = next((p[1] for p in plate_imgs if is_text(p[2])), FB)
     SB = FB
     cluster = tfill = tstroke = None
 else:
@@ -186,7 +198,7 @@ rep["overlay_geometry"] = {"cluster_bbox": CB, "title_fill_bbox": FB, "title_str
 # ---- 9. text alpha hygiene ----
 ta = np.zeros((H, W), np.uint8)
 for lay, bb, nm, _pf, _pt in plate_imgs:
-    if nm.startswith("title"):
+    if is_text(nm):
         ta[bb[1]:bb[3], bb[0]:bb[2]] = lay[:, :, 3]
 n, l, st, _ = cv2.connectedComponentsWithStats((ta > 40).astype(np.uint8), 8)
 small = [{"area": int(st[j, 4])} for j in range(1, n) if st[j, 4] < 40]
@@ -249,15 +261,27 @@ if os.path.exists(med_path):
     print(f"restoration residual {res_in:.4f} | x264 floor {qfloor:.4f} | ratio {res_in/max(qfloor,1e-6):.3f}")
 
 # ---- 12. glyph fidelity vs the original ----
+# Compare only frames where the title layer is actually ON.  Frame 0 is wrong by
+# construction: generated overlays fade in over the first second, so at k=0 the
+# "title pixels" in the REEL are bare wall and the metric measures the wall and the
+# subject instead of the glyph.
+# A clip can carry SEVERAL text plates on disjoint windows (a small logo that is
+# later replaced by a big one).  Unioning their masks and then measuring one
+# frame compares the frame against pixels of a plate that is not on screen there,
+# which reads as a catastrophic glyph error that is pure measurement.  Measure the
+# plate with the widest span, on a frame inside its own window.
+spans = [(t - f, f, t, lay, bb) for lay, bb, nm, f, t in plate_imgs if is_text(nm)]
 gm = np.zeros((H, W), bool)
-for lay, bb, nm, _pf, _pt in plate_imgs:
-    if nm.startswith("title"):
-        gm[bb[1]:bb[3], bb[0]:bb[2]] |= lay[:, :, 3] > 0
+gfk = 0
+if spans:
+    _span, tf0, tf1, lay, bb = max(spans, key=lambda z: z[0])
+    gm[bb[1]:bb[3], bb[0]:bb[2]] = lay[:, :, 3] > 0
+    gfk = (tf0 + tf1) // 2
 if gm.sum():
-    pa = reel[0][gm].astype(np.int16)
-    pb = final[0][gm].astype(np.int16)
+    pa = reel[gfk][gm].astype(np.int16)
+    pb = final[gfk][gm].astype(np.int16)
     d = np.abs(pa - pb).max(axis=1)
-    rep["glyph_fidelity"] = {"pixels": int(gm.sum()), "mean_abs_diff": round(float(d.mean()), 2),
+    rep["glyph_fidelity"] = {"frame": gfk, "pixels": int(gm.sum()), "mean_abs_diff": round(float(d.mean()), 2),
                               "p95_abs_diff": int(np.percentile(d, 95)),
                               "over_60_pct": round(float(100 * (d > 60).mean()), 2)}
     # Split the metric: the OPAQUE core of the plate must reproduce the
@@ -267,18 +291,18 @@ if gm.sum():
     opaque = np.zeros((H, W), bool)
     rim = np.zeros((H, W), bool)
     for lay, bb, nm, _pf, _pt in plate_imgs:
-        if nm.startswith("title"):
+        if is_text(nm):
             a = lay[:, :, 3]
             opaque[bb[1]:bb[3], bb[0]:bb[2]] |= (a == 255)
             rim[bb[1]:bb[3], bb[0]:bb[2]] |= (a > 0) & (a < 255)
     for nm2, m in (("opaque_core", opaque & gm), ("antialiased_rim", rim & gm)):
         if m.sum() == 0:
             continue
-        dd = np.abs(reel[0][m].astype(np.int16) - final[0][m].astype(np.int16)).max(axis=1)
+        dd = np.abs(reel[gfk][m].astype(np.int16) - final[gfk][m].astype(np.int16)).max(axis=1)
         rep["glyph_fidelity"][nm2] = {
             "pixels": int(m.sum()), "mean_abs_diff": round(float(dd.mean()), 2),
             "over_60_pct": round(float(100 * (dd > 60).mean()), 2)}
-    print(f"glyph fidelity: n={int(gm.sum())} mean|diff|={d.mean():.2f} "
+    print(f"glyph fidelity (frame {gfk}): n={int(gm.sum())} mean|diff|={d.mean():.2f} "
           f"p95={np.percentile(d,95):.0f} >60: {100*(d>60).mean():.2f}%")
     for nm2 in ("opaque_core", "antialiased_rim"):
         if nm2 in rep["glyph_fidelity"]:

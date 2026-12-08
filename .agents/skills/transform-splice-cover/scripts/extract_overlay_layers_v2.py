@@ -208,7 +208,10 @@ def stability(frames, box, tols, strip=96):
             d = np.abs(blk[:, :, :, ch].astype(np.int16) - med[None].astype(np.int16))
             dev = d if dev is None else np.maximum(dev, d)
         for t in tols:
-            within[t] += (dev <= t).sum(axis=0)
+            # the accumulator covers the WHOLE box, the strip only covers
+            # [a, b) -- adding the strip to the full-size array raises a
+            # broadcast error for any ROI taller than one strip
+            within[t][a - y0:b - y0] += (dev <= t).sum(axis=0)
         del blk, dev
     return {t: (within[t] >= 0.80 * n) for t in tols}
 
@@ -325,13 +328,22 @@ for spec in SPEC["layers"]:
         # -- white glyph bodies: white components in the median that look like
         #    glyphs.  A moving white garment is NOT in the median (it averages
         #    out), so this is far cleaner than a brightness threshold.
-        white = (((V > 238) & (S < 60)) & (excl == 0)).astype(np.uint8)
+        white_v = int(spec.get("white_v", 238))
+        white = (((V > white_v) & (S < 60)) & (excl == 0)).astype(np.uint8)
         n, l, st, _ = cv2.connectedComponentsWithStats(
             cv2.morphologyEx(white, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), 8)
         letters = np.zeros_like(white)
+        # The glyph-size caps are a property of the caption, not of the
+        # extractor: a 124 px tall title is rejected by a hard-coded 70 px
+        # ceiling, and the letters that survive are exactly the ones whose
+        # strokes happen to break the component into small pieces -- which is
+        # how a title ends up extracted as "ezu o".
+        min_area = int(spec.get("min_glyph_area", 40))
+        max_h = int(spec.get("max_glyph_h", 70))
+        max_w = int(spec.get("max_glyph_w", 90))
         for j in range(1, n):
             x, y, w, h, area = st[j]
-            if area >= 40 and h <= 70 and w <= 90:
+            if area >= min_area and h <= max_h and w <= max_w:
                 letters[l == j] = 1
         letters = fill_small_holes(letters, int(spec.get("max_hole", 12)))
         letters[excl > 0] = 0
@@ -346,8 +358,16 @@ for spec in SPEC["layers"]:
         # glyph and drops the hair; measured on one reel: 4 comps / 1268 px
         # at V>150 vs 6 comps / 2820 px (two of them hair) at V>60.
         red_v = int(spec.get("red_v", 60))
-        red = ((((Hh < 12) | (Hh > 168)) & (S > 130) & (V > red_v))
-               & (excl == 0)).astype(np.uint8)
+        # A sticker next to the text is not always red (a green heart, a blue
+        # flag).  `hue_ranges` overrides the red rule with explicit hue bands;
+        # the default keeps the original red-only behaviour.
+        sat_min = int(spec.get("sat_min", 130))
+        bands = [] if spec.get("no_sticker") else (
+            spec.get("hue_ranges") or [[0, 12], [168, 180]])
+        hm = np.zeros_like(Hh, bool)
+        for lo, hi in bands:
+            hm |= (Hh >= lo) & (Hh <= hi)
+        red = ((hm & (S > sat_min) & (V > red_v)) & (excl == 0)).astype(np.uint8)
         n2, l2, st2, _ = cv2.connectedComponentsWithStats(
             cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), 8)
         colour = np.zeros_like(red)
@@ -476,9 +496,13 @@ for spec in SPEC["layers"]:
         # its pixels change.
         boxes = spec["boxes"]
         w0, w1 = spec.get("window", [0, PRE_END - 1])
-        red_s = int(spec.get("red_s", 130))
+        red_s = int(spec.get("red_s", spec.get("sat_min", 130)))
         red_v = int(spec.get("red_v", 60))
         red_h = int(spec.get("red_h", 12))
+        # A sticker is not always red -- a green heart, a blue flag.  When the
+        # spec gives explicit `hue_ranges` (OpenCV hue 0..180), use them
+        # instead of the red band; the default keeps red-only behaviour.
+        hue_ranges = spec.get("hue_ranges")
         os.makedirs(f"{LAY}/{name}", exist_ok=True)
         full = [[] for _ in range(C)]
         areas = []
@@ -489,8 +513,13 @@ for spec in SPEC["layers"]:
                 if sub.size == 0:
                     continue
                 sh = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-                r = (((sh[:, :, 0] < red_h) | (sh[:, :, 0] > 180 - red_h))
-                     & (sh[:, :, 1] > red_s) & (sh[:, :, 2] > red_v)).astype(np.uint8)
+                hm = np.zeros(sh[:, :, 0].shape, bool)
+                if hue_ranges:
+                    for lo, hi in hue_ranges:
+                        hm |= (sh[:, :, 0] >= lo) & (sh[:, :, 0] <= hi)
+                else:
+                    hm = (sh[:, :, 0] < red_h) | (sh[:, :, 0] > 180 - red_h)
+                r = (hm & (sh[:, :, 1] > red_s) & (sh[:, :, 2] > red_v)).astype(np.uint8)
                 cnts, _ = cv2.findContours(r, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 if not cnts:
                     continue
