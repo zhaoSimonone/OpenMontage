@@ -38,6 +38,10 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 会话文件默认解析 `~/.config/aigc-workbench/aigc-shelf-session.json`（不是 `~/.config/aigc-shelf-session.json`）。
 删除文件只能用 `"/Users/macbook/.minimax/bin/mavis-trash" -- <target>`（可恢复）。
 
+> **AIGC 会话 30 天 TTL**：过期后所有接口 401，本机没有任何凭据能自动重登（`upload_assets.py` 会在密码提示处
+> `EOFError`）。每批开工前先跑 `python3 "$UP/login.py" --check`；失效就让人交互跑一次 `login.py`。
+> 上传脚本只用标准库传输，所以 `$VPY`（无 requests）和 `python3` 都能跑。
+
 > 以上都是**本机**（macOS / 用户 macbook）的路径。换机器或换用户时要重新解析四处：ffmpeg 二进制目录、`$VPY` 解释器、
 > 流水线脚本目录 `$S`、回收站工具 `mavis-trash`。脚本本身不硬编码任何成片目录，全部以 `--root` 为入口（已核对 9 个脚本的参数）。
 
@@ -162,6 +166,19 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 21. 问卷卡片用户看不到 → 每个问题都要在回复正文里用文字讲清（选项 + 推荐 + 依据），再配合卡片。
 22. 清理前先查引用：把 `job.json` / 计划里出现的路径按 JSON 路径分类，**执行链（`steps`/`spec.steps`/`outputs`/`final`）里的引用不能删**，只在 `decisions`/`risks`/`notes` 文字里的可以删（本次 99 处全在文字里）。
 23. 报告里不输出带签名的 `thumbUrl` 等字段；不声称「质量已验证」——子代理只负责执行与取证，结论由 M4 下。
+24. 素材被外部批量改名（文件名被清洗）再标 `done-` 之后，记录里有**两类**路径要同步：值（`folder` /
+    `inputs` / `plan` / `spec` / `delivered` + `plans/*.json`）和**键**（`analysis.per_input` /
+    `clip_ranges` / `audio.fingerprint_corr`）。用 `batch_sync_paths.py` → `batch_rekey_analysis.py`
+    （**顺序不能反**，后者靠 `inputs[].path` 配对）。漏掉键的后果是看板/报告按 `per_input[inputs[i].path]`
+    查表**静默取空**，切点候选/强峰/场景色差全变「—」，不报任何错。
+25. 同步脚本自身的两个坑：顶层 `folder` 是纯字符串，只遍历 dict/list 的实现会漏掉它；
+    `--root` 被 `resolve()` 之后（如 `/tmp` → `/private/tmp`）记录里的「原样」路径匹配不上根目录，
+    必须「原样 + 解析后」两套基准都认。两个脚本都是「有未解析就整任务不写盘 + 退出码 1」。
+26. 把变装点推到指定帧只能在 **60fps 侧**补帧（`tpad=start=N:start_mode=clone` 放在 `fps=60` 之后）；
+    24fps 侧补帧无效（克隆帧 pts=0 与原第 0 帧同 pts，被 `fps` 滤镜吃掉）。链尾
+    `fps=…:start_time=…` 会吞掉结尾 1 帧，`trim=end_frame=N` 必须放在它之后。
+27. 成片级帧映射核对必须加 `-fps_mode passthrough`（默认 CFR 会在起始空档补帧）；
+    `-f framemd5` 要加 `-an`，`-f md5`（音轨）**不能**加 `-an`。
 
 ---
 
@@ -207,6 +224,14 @@ $VPY "$ORG/organize_assets.py" apply --plan /tmp/organize_xx.json --confirm
 # 标 done-（需人授权）：先备份，再改名，再同步路径
 cp -p "$ROOT/_batch/<job_id>/job.json" "$ROOT/_batch/<job_id>/job.json.bak_before_done"
 mv "$ROOT/<job_id>" "$ROOT/done-<job_id>"
+```
+
+**改名后的记录同步**（先 dry-run 看映射，再 `--apply`；两个脚本顺序不能反）：
+
+```bash
+$VPY "$S/batch_sync_paths.py" --root "$ROOT" --apply      # 值：folder/inputs/plan/spec/delivered + plans/*.json
+$VPY "$S/batch_rekey_analysis.py" --root "$ROOT" --apply  # 键：analysis.per_input / clip_ranges / fingerprint_corr
+# 校验：除 job.steps[].cmd 外没有失效绝对路径；per_input 的键集合 == inputs[].path 集合
 ```
 
 **改名后的路径全量同步**（每个文件先备份；长路径优先替换，避免 `A` 是 `A-B` 前缀时误伤；`folder_name` 不动）：

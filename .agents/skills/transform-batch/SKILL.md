@@ -287,3 +287,22 @@ $VPY $S/batch_review.py --root "$ROOT"
 * 批准后调整 `extract_spec.json`（去掉某层、加 `exclude_boxes`）属于实现细节，但必须在文件里加
   `_note` 写明依据（谁的决定、实测数据），不要静默改。
 * 交付到素材文件夹的文件**不会被覆盖**：要替换已交付的成片，必须先把旧文件移入废纸篓再重跑。
+* **素材被外部批量改名后，必须补跑两个同步脚本**（只重跑 `batch_plan.py` 不会修好记录）：
+  ```bash
+  $VPY $S/batch_sync_paths.py --root "$ROOT" --apply      # folder/inputs/plan/spec/delivered + plans/*.json
+  $VPY $S/batch_rekey_analysis.py --root "$ROOT" --apply  # analysis 里以路径为键/值的字典
+  ```
+  `batch_sync_paths.py` 按「上级目录已加 done- / 自身加 done- / 文件名清洗 / 按字节数」解析旧路径；
+  只要有一个路径解析不了就**整任务不写盘**并以退出码 1 结束。`job.steps[].cmd` 永远不动（执行记录）。
+  `batch_rekey_analysis.py` 必须放在它**后面**跑：`analysis.per_input` / `clip_ranges` /
+  `audio.fingerprint_corr` 的键要和 `inputs[].path` 一致，否则 `batch_board` / `batch_report`
+  按 `per_input[inputs[i].path]` 查表会**静默返回空**——切点候选、强峰、场景色差全变「—」，不报任何错。
+  两个脚本都先 dry-run 打印映射，加 `--apply` 才写盘；`--job <slug>` 可只处理一个任务。
+* **把变装点推到指定帧只能在 60fps 侧补帧**：`tpad=start=N:start_mode=clone` 必须放在 `fps=60` 之后；
+  放在 24fps 侧（`setpts` 之后）时克隆帧 pts=0 与原第 0 帧同 pts，会被 `fps` 滤镜吃掉，补了等于没补。
+* 链尾的 `fps=…:start_time=…` 会吞掉结尾 1 帧 → `trim=end_frame=N` 必须写在它**之后**。
+* 成片级帧映射核对必须加 `-fps_mode passthrough`（默认 CFR 会在起始空档补帧，核对结果不可信）；
+  `-f framemd5` 要加 `-an`，而 `-f md5`（音轨）**不能**加 `-an`。
+* **AIGC 会话 30 天过期**：过期后 `GET /api/auth/me` 与 `POST /api/assets/check-hashes` 一律 401，
+  本机没有任何凭据可自动重登（env / shell rc / 钥匙串都没有），`upload_assets.py` 会在密码提示处 `EOFError`。
+  开工前先用 `python3 "$UP/login.py" --check` 无交互验证；失效就让人交互跑一次 `login.py` 再继续。
