@@ -35,7 +35,8 @@ description: |
 ## 环境
 
 ```bash
-export PATH="/Users/macbook/.cache/ffmpeg-bin/darwin_arm64:$PATH"   # ffmpeg/ffprobe 7.0，系统 PATH 没有
+# ffmpeg/ffprobe 7.0 已在 PATH 上（~/.local/bin 软链到 ~/.cache/ffmpeg-bin/darwin_arm64），
+# 脚本本身也用绝对路径兜底，所以这行 export 现在只是保险，可以不设
 VPY=/Users/macbook/Desktop/dev/code/palmier-pro/.venv-lama/bin/python  # numpy/scipy/opencv/PIL 齐备
 S=/Users/macbook/Desktop/dev/code/OpenMontage/.agents/skills/transform-batch/scripts
 ROOT="/Users/macbook/Desktop/AIGC/1205视频/成片"     # 换成用户的成片目录
@@ -280,7 +281,7 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
 
 ## 常见坑（已在本流水线里规避）
 
-* ffmpeg 不在系统 PATH；抠像/音频脚本必须用 `$VPY`。
+* ffmpeg/ffprobe 已在 PATH（`~/.local/bin` 软链，7.0）；抠像/音频脚本仍必须用 `$VPY`（系统 python3 缺 scipy）。
 * `-fps_mode passthrough` 是输出侧选项，必须写在 `-i` 之后。
 * rawvideo 管道必须在 `-i -` 之前声明 `-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`。
 * 分析帧（JPG/缩略）绝不能作为成片组装源。

@@ -40,7 +40,7 @@ description: |
 ## 环境（本机）
 
 ```bash
-export PATH="/Users/macbook/.cache/ffmpeg-bin/darwin_arm64:$PATH"   # ffmpeg/ffprobe 7.0，系统 PATH 里没有
+# ffmpeg/ffprobe 7.0 已在 PATH 上（~/.local/bin 软链），这行 export 只是保险
 VPY=/Users/macbook/Desktop/dev/code/palmier-pro/.venv-lama/bin/python   # numpy/scipy/opencv/PIL 齐备
 LAMA=/Users/macbook/Desktop/dev/code/palmier-pro/.agents/skills/video-local-lama-inpaint/scripts/lama_remove_overlay.py
 ```

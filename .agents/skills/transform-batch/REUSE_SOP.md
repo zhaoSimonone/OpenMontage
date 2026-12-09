@@ -24,7 +24,7 @@
 ## 1. 环境（每个 bash 调用都是新 shell，export 不跨调用）
 
 ```bash
-export PATH="/Users/macbook/.cache/ffmpeg-bin/darwin_arm64:$PATH"   # ffmpeg/ffprobe 7.0，系统 PATH 没有
+# ffmpeg/ffprobe 7.0 已在 PATH 上（~/.local/bin 软链）；下面两行仍用绝对路径，行为不变
 FF=/Users/macbook/.cache/ffmpeg-bin/darwin_arm64/ffmpeg
 FP=/Users/macbook/.cache/ffmpeg-bin/darwin_arm64/ffprobe
 VPY=/Users/macbook/Desktop/dev/code/palmier-pro/.venv-lama/bin/python   # numpy/scipy/opencv/PIL 齐备
