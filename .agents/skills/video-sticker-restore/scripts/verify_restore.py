@@ -45,6 +45,8 @@ def main():
     p.add_argument("--overlay-last-frame", type=int, required=True, help="最后一张带贴图的帧号")
     p.add_argument("--expect-frames", type=int, default=0)
     p.add_argument("--tail-start", type=float, default=0.0, help="尾段起点（秒），检查是否有静音")
+    p.add_argument("--ref", default="", help="参照原片（音画时长基准）：成片的音画末端关系应与原片一致，"
+                                             "即不引入新的偏差；不给则用绝对阈值 0.05s 判")
     p.add_argument("--max-decode-frames", type=int, default=240,
                    help="解码帧数上限（内存保护）。贴图窗口超过它时撤除帧检查会被跳过并给 WARN，"
                         "需要覆盖更靠后的撤除帧就调大（每帧约占 w*h*3 字节，成片与底板各一份）")
@@ -67,8 +69,42 @@ def main():
         fails.append("成片没有音轨")
     if a.expect_frames and nb and nb != a.expect_frames:
         fails.append(f"帧数 {nb} != 期望 {a.expect_frames}")
-    if aud and abs(float(aud[0]["duration"]) - dur) > 0.05:
-        fails.append(f"音视频时长不一致：{float(aud[0]['duration']):.3f} vs {dur:.3f}")
+    if aud:
+        # 音视频时长按「末端时间」比（start_time + duration），不是直接比 duration：
+        # 多数原片的视频流 start_time≈0.116s 而音轨从 0 开始，素材固有的这个偏移会被
+        # 误判成缺陷（实测 1208 批次原始差 0.14s > 0.05s 阈值，而末端差只有 0.024s）。
+        a0 = aud[0]
+        a_dur = float(a0["duration"])
+        a_start = float(a0.get("start_time", 0) or 0)
+        v_start = float(v.get("start_time", 0) or 0)
+        end_gap = abs((a_start + a_dur) - (v_start + dur))
+        print(f"[时长] 视频 {v_start:.6f}+{dur:.6f}={v_start + dur:.6f}s · "
+              f"音频 {a_start:.6f}+{a_dur:.6f}={a_start + a_dur:.6f}s · 末端差 {end_gap:.4f}s")
+        # 给了 --ref 就跟原片比：判据是「成片相对原片没有引入新的音画偏差」。
+        # 素材固有的偏移（原片音轨比视频长、视频流 start_time≈0.116s）不是我们造成的，
+        # 绝对阈值会把忠实复刻原片时间轴的成片判成缺陷
+        # （艾莉莎实测：原片末端差就是 0.0744s，成片与原片完全一致）。
+        if a.ref:
+            rd = probe(a.ffprobe, a.ref)
+            rv = next(s for s in rd["streams"] if s["codec_type"] == "video")
+            ra = next((s for s in rd["streams"] if s["codec_type"] == "audio"), None)
+            if ra is not None:
+                r_v_end = float(rv.get("start_time", 0) or 0) + float(rv["duration"])
+                r_a_end = float(ra.get("start_time", 0) or 0) + float(ra["duration"])
+                ref_gap = abs(r_a_end - r_v_end)
+                drift = abs(end_gap - ref_gap)
+                print(f"[时长] 参照原片末端差 {ref_gap:.4f}s → 成片偏差 {drift:.4f}s（阈值 0.05s）")
+                if drift > 0.05:
+                    fails.append(f"音视频末端关系与原片不一致：偏差 {drift:.3f}s"
+                                 f"（成片 {end_gap:.3f}s vs 原片 {ref_gap:.3f}s）")
+            else:
+                print("[时长] 参照原片没有音轨，退回绝对阈值判据")
+                if end_gap > 0.05:
+                    fails.append(f"音视频时长不一致：音频末端 {a_start + a_dur:.3f} vs 视频末端 {v_start + dur:.3f}"
+                                 f"（差 {end_gap:.3f}s）")
+        elif end_gap > 0.05:
+            fails.append(f"音视频时长不一致：音频末端 {a_start + a_dur:.3f} vs 视频末端 {v_start + dur:.3f}"
+                         f"（差 {end_gap:.3f}s）")
 
     # 2) 解码
     err = run([a.ffmpeg, "-v", "error", "-i", a.final, "-f", "null", "-"]).stderr.decode().strip()
