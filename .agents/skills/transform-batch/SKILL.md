@@ -192,6 +192,26 @@ $VPY $S/batch_review.py --root "$ROOT"
 汇总 `_batch/review.md`，含 **done- 改名候选（只列不改）**。
 身份泄漏帧数、黑条残余、贴图稳定性**不在本脚本判定**，要看验收卡与专项 verify 脚本输出。
 
+### 7. progress —— 生成执行进度页（可交付的单文件 HTML）
+
+```bash
+$VPY $S/batch_progress.py --root "$ROOT"                     # 默认写 $ROOT/执行进度.html
+$VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
+```
+
+* **不要手写这一页**：脚本读 `_batch/*/job.json` + `_batch/uploaded_assets.json` 生成，
+  状态、帧数口径、AIGC 入库情况自动对得上；每次里程碑变化重跑脚本覆盖同一文件。
+* **输出位置**：`<成片目录>/执行进度.html`（与这批视频放在一起，能直接发给别人）。
+  页面**自包含**：样式内联、不引用任何本地文件、不引外链。
+* **完成时间**：每个任务的完成时间取**交付成片的文件 mtime**（拿不到时退到最后一个步骤的时间）。
+  页面头部另有「批次完成时间」＝全部任务里最晚的那个。
+* **手写叙述**（决策、踩坑、时间线、关键路径、逐任务补充说明）放 `_batch/progress_notes.json`，
+  键：`lead` / `stages` / `benches` / `jobs`（按 job_id 给 name/how/qa/note）/ `decisions` /
+  `problems` / `timeline` / `paths`。没有这个文件脚本也能跑（只出自动统计口径）。
+* **必须复核**：生成后至少看一次桌面（1280）与手机（390）截图，确认没有横向溢出、
+  任务名没有被挤断行；有溢出就调 `batch_progress.py` 里的 CSS 再重跑，别手改 HTML。
+* 表格列：任务 / 类型 / 状态 / **完成时间** / 做法 / 验收 / 备注。
+
 ## spec 契约（写进 job.json 的 `spec`）
 
 ```json
