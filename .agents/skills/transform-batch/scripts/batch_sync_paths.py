@@ -6,7 +6,8 @@
 2. 素材文件被外部批量清洗过文件名（`（）()…：　 ` → `_`、连续 `_` 合并、`_.` → `.`、去掉结尾 `_`）；
 3. 两者同时发生。
 
-只改 job.json 的 `folder` / `inputs` / `plan` / `spec` / `delivered` 与 `plans/<job>.json`。
+只改 job.json 的 `folder` / `inputs` / `plan` / `spec` / `delivered`、`plans/<job>.json`
+以及 `_batch/upload_manifest.json` / `_batch/uploaded_assets.json` 里的绝对路径。
 **不改 `job.steps[].cmd`** —— 那是执行记录（当时真实跑过的命令），属于 provenance。
 
 `analysis` 子树里「以路径为键」的字典（`per_input` / `clip_ranges` / `audio.fingerprint_corr`）
@@ -133,6 +134,64 @@ def apply_to(node, mapping):
     return node, 0
 
 
+def collect_size_hints(root) -> dict:
+    """按字节数匹配的线索：job.inputs 的 probe.size_bytes + 上传回执里的 sizeBytes。"""
+    hints = {}
+    for job in iter_all_jobs(root):
+        for i in job.get("inputs", []) or []:
+            sz = (i.get("probe") or {}).get("size_bytes")
+            if sz:
+                hints[i["path"]] = sz
+    receipt = batch_dir(root) / "uploaded_assets.json"
+    if receipt.exists():
+        try:
+            data = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        for item in (data.get("assets") or []):
+            p, sz = item.get("path"), item.get("sizeBytes")
+            if p and sz:
+                hints.setdefault(p, sz)
+    return hints
+
+
+def sync_manifests(root, bases, size_hints, apply: bool):
+    """上传清单 / 上传回执里的绝对路径也要跟着改名走，否则回执指向不存在的文件。"""
+    fixed = missed = 0
+    for name in ("upload_manifest.json", "uploaded_assets.json"):
+        f = batch_dir(root) / name
+        if not f.exists():
+            continue
+        data = json.loads(f.read_text(encoding="utf-8"))
+        targets = []
+        walk_strings(data, targets, bases)
+        if not targets:
+            continue
+        mapping, misses = {}, []
+        for t in sorted(set(targets)):
+            new, how = resolve(t, size_hints.get(t))
+            if new:
+                mapping[t] = new
+                print("   [%s] %s" % (how, Path(t).name))
+                print("        -> %s" % Path(new).name)
+            else:
+                misses.append((t, how))
+        if misses:
+            for t, how in misses:
+                print("   [未解析] %s（%s）" % (Path(t).name, how))
+            print("== %s !! 存在未解析路径，本文件不写盘" % name)
+            missed += len(misses)
+            continue
+        data, n = apply_to(data, mapping)
+        if n:
+            print("== %s 替换 %d 处%s" % (name, n, "（已写盘）" if apply else "（dry-run）"))
+            if apply:
+                f.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                             encoding="utf-8")
+            fixed += n
+    return fixed, missed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -214,6 +273,12 @@ def main() -> int:
                                      encoding="utf-8")
 
     print("\n合计：替换 %d 处，未解析 %d 处" % (total_fix, total_miss))
+    mf, mm = sync_manifests(root, bases, collect_size_hints(root), args.apply)
+    if mf or mm:
+        print("清单/回执：替换 %d 处，未解析 %d 处" % (mf, mm))
+        total_fix += mf
+        total_miss += mm
+    print("\n总计：替换 %d 处，未解析 %d 处" % (total_fix, total_miss))
     return 1 if total_miss else 0
 
 

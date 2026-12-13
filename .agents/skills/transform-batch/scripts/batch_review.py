@@ -6,7 +6,7 @@
   * 音轨解码 MD5 与基准一致（拼接类；换声类只查音轨存在且尾段有声）；
   * 逐帧来源抽查：拼接类在切点前后各取帧，确认前段来自 --a、后段来自 --b；
   * 验收卡：首帧 / C-1 / C / C+1 / 中段 / 末帧 拼图，供人批量过目。
-绝不自动重命名文件夹；done- 候选只写进 _batch/review.md 等你确认。
+本脚本只出验收卡；上传回读后用 batch_mark_done.py 标记文件夹。
 
 用法:
   $VPY batch_review.py --root <root>
@@ -237,7 +237,7 @@ def main() -> int:
         folder = Path(job["folder"])
         if r["pass"] and not folder.name.startswith("done-"):
             rename.append(f"{folder}  →  done-{folder.name}")
-    lines += ["", "## done- 改名候选（需你确认，本脚本不会改）", ""]
+    lines += ["", "## 待收尾候选（上传并回读核验后标记 done-）", ""]
     lines += [f"- {x}" for x in rename] or ["- 无"]
     (root / "_batch" / "review.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     write_queue(root)

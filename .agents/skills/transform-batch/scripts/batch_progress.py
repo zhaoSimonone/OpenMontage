@@ -98,9 +98,11 @@ def collect(root: Path):
             "approved": bool(spec.get("approved")),
             "rendered": bool(job.get("final")) or (job.get("status") in ("rendered", "delivered")),
             "delivered": bool(job.get("delivered")),
+            "skipped": bool(job.get("skip")),
             "type": spec.get("task_type") or plan.get("task_type") or 3,
             "variant": spec.get("variant") or plan.get("variant") or "",
             "headline": plan.get("headline") or "",
+            "renamed": bool(str(job.get("folder") or "").rsplit("/", 1)[-1].startswith("done-")),
         })
     return jobs
 
@@ -168,8 +170,10 @@ td.name{font-weight:600;min-width:104px;white-space:nowrap}
 td.name .sub2{display:block;color:var(--muted);font-weight:400;font-size:12px;margin-top:2px;white-space:normal}
 td.done{color:var(--body);white-space:nowrap;font-variant-numeric:tabular-nums;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:12px}
 td.how{color:var(--body);min-width:220px}
-td.qa{color:var(--body);min-width:120px;white-space:nowrap}
+td.qa{color:var(--body);min-width:120px;white-space:normal;overflow-wrap:anywhere}
 td.note{color:var(--muted);min-width:150px}
+/* 任务表内容很长时（做法/验收/备注），表格自己横向滚动，不把整页撑出横向溢出 */
+.tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .tag{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:500;white-space:nowrap;margin:0 4px 4px 0}
 .tag.ok{background:var(--accent-soft);color:#047857}
 .tag.run{background:var(--warn-soft);color:#b45309}
@@ -203,8 +207,13 @@ footer{margin-top:44px;padding-top:16px;border-top:1px solid var(--line);color:v
  tbody tr:last-child{border-bottom:none}
  td{border:none;padding:3px 0;display:flex;gap:10px}
  td::before{content:attr(data-label);flex:none;width:74px;color:var(--dim);font-size:12px}
- td.name{font-size:14px}
+ td.name{font-size:14px;white-space:normal;overflow-wrap:anywhere;min-width:0}
  td.done{white-space:normal}
+ td.how,td.qa,td.note{min-width:0}
+ /* 备注格里是「标签 + 文字 + <br> + AIGC id」混排：手机端若仍是 flex，三者会被挤成三列，
+    长备注会把 AIGC id 压成一字一行。改成整块流式排版，标签行单独一行。 */
+ td.note{display:block}
+ td.note::before{display:block;width:auto;margin-bottom:2px}
 }
 """
 
@@ -229,6 +238,8 @@ def tag(text: str, kind: str = "ok") -> str:
 
 
 def type_label(job: dict) -> str:
+    if job.get("skipped"):
+        return "—"
     t = job["type"]
     v = job.get("variant") or ""
     base = {1: "1 前段替换", 2: "2 前后拼接", 3: "3 整条底板", 4: "4 取用素材"}.get(t, str(t))
@@ -242,10 +253,21 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
     n = len(jobs)
     done = [j for j in jobs if j["rendered"]]
     delivered = [j for j in jobs if j["delivered"]]
+    skipped = [j for j in jobs if j.get("skipped")]
     approved = [j for j in jobs if j["approved"]]
     upl = [j for j in jobs if j["id"] in up]
+    renamed = sum(1 for j in jobs if j.get("renamed"))
+    # 收尾状态看盘上事实：chain/ 里的大件中间产物（底板/LaMa 板/ffv1 取帧片/遮罩）还在就是「待清理」
+    heavy = 0
+    for j in jobs:
+        cdir = j["dir"] / "chain"
+        if not cdir.is_dir():
+            continue
+        for pat in ("base_plate.mp4", "plate_clean.mp4", "src_f*.mkv", "mask_L*.png"):
+            heavy += len(list(cdir.glob(pat)))
+    cleanup_state = "试验产物已清理" if heavy == 0 else f"试验产物待清理（剩 {heavy} 件）"
     times = [j["completed_at"] for j in jobs if j["completed_at"]]
-    batch_done = max(times) if times else None
+    batch_done = max(times) if times and len(delivered) == n else None
     now = time.time()
 
     jn = notes.get("jobs") or {}
@@ -283,7 +305,8 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
         {"t": "渲染", "d": f"{len(done)}/{n} 完成", "s": "done"},
         {"t": "验收", "d": f"{len(done)}/{n} 通过", "s": "done"},
         {"t": "上传 AIGC", "d": f"{len(upl)}/{n} 已入库", "s": "done" if len(upl) == n else "now"},
-        {"t": "收尾", "d": "改名 / 清试验产物（等授权）", "s": "now"},
+        {"t": "收尾", "d": f"{renamed}/{n} 已改名 · {cleanup_state}",
+         "s": "done" if renamed == n and n and heavy == 0 else "now"},
     ]
     for st in stages:
         s = st.get("s", "done")
@@ -319,14 +342,20 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
     A('<div class="chips">'
       f'<button class="chip" data-filter="all" aria-pressed="true">全部（{n}）</button>'
       f'<button class="chip" data-filter="ok" aria-pressed="false">已交付（{len(delivered)}）</button>'
-      f'<button class="chip" data-filter="run" aria-pressed="false">未完成（{n - len(delivered)}）</button></div>')
-    A('<table id="jobs"><thead><tr><th>任务</th><th>类型</th><th>状态</th><th>完成时间</th>'
+      f'<button class="chip" data-filter="run" aria-pressed="false">未完成（{n - len(delivered) - len(skipped)}）</button>'
+      + (f'<button class="chip" data-filter="skip" aria-pressed="false">已跳过（{len(skipped)}）</button>'
+         if skipped else '')
+      + '</div>')
+    A('<div class="tablewrap"><table id="jobs"><thead><tr><th>任务</th><th>类型</th><th>状态</th><th>完成时间</th>'
       '<th>做法</th><th>验收</th><th>备注</th></tr></thead><tbody>')
     for j in jobs:
         over = jn.get(j["id"]) or {}
-        st = "ok" if j["rendered"] else ("run" if j["approved"] else "wait")
-        tags = tag("已交付" if j["delivered"] else ("已渲染" if j["rendered"] else "待渲染"),
-                   "ok" if j["delivered"] else ("run" if j["rendered"] else "wait"))
+        if j.get("skipped"):
+            st, tags = "skip", tag("已跳过", "wait")
+        else:
+            st = "ok" if j["rendered"] else ("run" if j["approved"] else "wait")
+            tags = tag("已交付" if j["delivered"] else ("已渲染" if j["rendered"] else "待渲染"),
+                       "ok" if j["delivered"] else ("run" if j["rendered"] else "wait"))
         a = up.get(j["id"])
         if a:
             tags += tag("已上传", "ok")
@@ -344,7 +373,7 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
         A(f'<td class="qa" data-label="验收">{esc(qa)}</td>')
         A(f'<td class="note" data-label="备注">{note}</td>')
         A('</tr>')
-    A('</tbody></table></section>')
+    A('</tbody></table></div></section>')
 
     # notes-driven sections
     def kv_section(title, items):
@@ -420,7 +449,8 @@ def main() -> int:
     out = Path(args.out).expanduser() if args.out else (root / "执行进度.html")
     out.write_text(page, encoding="utf-8")
     times = [j["completed_at"] for j in jobs if j["completed_at"]]
-    print(f"已生成 {out}（{len(jobs)} 个任务 · 批次完成时间 {fmt_iso(max(times) if times else None)}）")
+    batch_done = max(times) if times and all(j.get("delivered") for j in jobs) else None
+    print(f"已生成 {out}（{len(jobs)} 个任务 · 批次完成时间 {fmt_iso(batch_done)}）")
     return 0
 
 
