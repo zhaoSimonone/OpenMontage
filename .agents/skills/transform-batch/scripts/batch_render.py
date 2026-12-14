@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 PALMIER_SKILLS = Path("/Users/macbook/Desktop/dev/code/palmier-pro/.agents/skills")
 
 CENSOR_SCRIPTS = {
-    "video-holy-light-censor": PALMIER_SKILLS / "video-holy-light-censor/scripts/blur_censor.py",
+    "video-holy-light-censor": HERE.parents[1] / "video-holy-light-censor/scripts/blur_censor.py",
     "video-exact-sticker-cover": PALMIER_SKILLS / "video-exact-sticker-cover/scripts/apply_exact_sticker_cover.py",
     "video-overlay-censor": PALMIER_SKILLS / "video-overlay-censor/scripts/apply_overlay.py",
     "video-local-lama-inpaint": PALMIER_SKILLS / "video-local-lama-inpaint/scripts/lama_remove_overlay.py",
@@ -109,11 +109,12 @@ def build_censor_cmd(entry: dict, src: Path, out: Path) -> list[str]:
     a = entry.get("args", {})
     cmd = [VPY, str(script), "--input" if skill != "video-local-lama-inpaint" else "--source", str(src)]
     if skill == "video-holy-light-censor":
-        cmd += ["--output", str(out)]
+        from om_batch_common import FFMPEG, FFPROBE
+        cmd += ["--output", str(out), "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE]
         for k in ("start", "end", "blur", "core", "smooth", "offset", "band", "search-radius",
                   "track-pad", "zone-width", "zone-height", "reference-frame", "min-area",
                   "hue", "sat", "val", "sigma-min", "sigma-max", "plateau", "milk",
-                  "holy-size", "holy-lobes", "sticker-text", "glow", "glow-scale", "audio"):
+                  "holy-size", "holy-lobes", "sticker-text", "glow", "glow-scale"):
             if k in a:
                 cmd += [f"--{k}", str(a[k])]
         for s in a.get("seed", []):

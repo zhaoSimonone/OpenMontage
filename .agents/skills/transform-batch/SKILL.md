@@ -41,6 +41,13 @@ description: |
    包括突兀插入的近景和短暂闪现的单帧。普通半身镜头仍可保留。发现大头特写须修掉整段；
    合格替代做不出来就 hold 该条，继续其他任务。
 
+10. **成片前半段必须是生成的蓝发人物**。总帧数 N 按原片解码帧计，输出区间
+    `[0, ceil(N/2))` 全部取自已核实为蓝发人物的生成视频，首镜优先正面。
+    原片画面仅可从中点起用于中段或后段。原声、贴图按各自规则保留。
+    前半段修复大头特写也遵守此限制，先尝试同造型的其他合格生成镜头。
+    计划写明每段输出帧和源帧映射，验收逐帧核对前半段来源、蓝发造型及中点接缝。
+    合格素材不足时 hold 该条，记录缺帧数，继续其他任务。
+
 ## 环境
 
 ```bash
@@ -138,7 +145,7 @@ agent 逐个任务看 `qa/` 图后写 `_batch/plans/<slug>.json`，再跑 `batch
 * 取用区间在 head / tail 之间的取舍：按动作节奏对齐（把原片关键动作的输出帧号算出来比）。
 * 大头特写：先扫拟用区间，结合镜头跳变和密集缩略找候选，再从源视频直解逐帧确认首末帧。
   在 `decisions` 记录每段输出帧范围、对应源帧、替换来源与 QA 图，修复时优先选已授权的生成素材中
-  构图合格的同造型区间；已有原片使用授权时，也可用原片同造型、动作相近的连续帧等长替换。
+  构图合格的同造型区间；仅从成片中点起，也可用已授权原片中同造型、动作相近的连续帧等长替换。
   如果同时间点原片会跳回变装前，另选原片同造型区间，并记录两端动作、发色与场景变化。
   保持总帧数、变装卡点、贴图时间窗和音轨验收要求。缩放或移动贴图无法修复大头特写本身。
 * 其他冲突：先做源文件直解的低成本候选。贴图先试提取与目视复核，保留可行方案与风险；
@@ -264,10 +271,10 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
   有烧录贴图时走 `extract_overlay_layers_v2.py → compose_splice_yuv.py → verify_splice.py`；
   类型 3 走 `extract_sticker_sprite.py（mask → LaMa 板 → extract）→ build_audio_swap.py → build_final.sh → verify_restore.py`。
   参数与坑见各自 SKILL.md，本 skill 不重复。
-* `censor` —— palmier-pro 遮挡，按顺序串接，上一步产物是下一步输入：
+* `censor` —— 可选遮挡，韩文圣光使用项目内 ../video-holy-light-censor/SKILL.md，其余使用 palmier-pro，按顺序串接，上一步产物是下一步输入：
   ```json
   {"skill": "video-holy-light-censor", "suffix": "圣光",
-   "args": {"start": 8.333, "end": 12.167, "seed": ["420,1570"], "band": "500,700",
+   "args": {"start": 8.333, "end": 12.167, "track_file": "/abs/tracks.json", "holy-size": "83,104;80,78",
             "sticker_style": true, "sticker_look": "korean"}}
   {"skill": "video-exact-sticker-cover", "args": {"rect": ["306,1288,468,622"], "start": 0, "end": 3.2}}
   {"skill": "video-overlay-censor", "args": {"overlay": "/abs/a.gif", "start": 1.0, "end": 4.0,
@@ -275,7 +282,7 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
                                              "remove_edge_white": true}}
   {"skill": "video-local-lama-inpaint", "args": {"mask": ["/abs/mask.png"], "crf": "12"}}
   ```
-  遮挡参数（区域、种子点、时间窗、样式）必须由人确认；脚本只负责执行与留痕。
+  用户指定遮挡目标和范围后自行测量轨道、尺寸和时间窗。韩文圣光每个区域独立使用 wide 高斯预设，不传 holy-lobes。
 * `deliver_to_source` —— **默认就是该任务的素材文件夹**（`job.folder`），成片文件名默认
   `<原片名>_剪辑成片.mp4`，对比视频默认 `对比_原视频_vs_成片_剪辑成片.mp4`（沿用素材目录既有前缀约定）。
   plan 里可用 `deliver_tag` / `deliver_name` / `compare_deliver_name` 覆盖；同名已存在则不覆盖并告警。
@@ -297,7 +304,7 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
 |---|---|
 | 单个任务、要精细控制 | `transform-splice-cover` / `transform-split` / `video-sticker-restore` |
 | 一批任务、要统一确认与留痕 | **本 skill**（内部仍调用上面这些 skill 的脚本） |
-| 只做遮挡/去水印 | palmier-pro 的 `video-holy-light-censor` / `video-exact-sticker-cover` / `video-overlay-censor` / `video-local-lama-inpaint` |
+| 只做遮挡/去水印 | 项目内韩文圣光或 palmier-pro 其他工具 `video-holy-light-censor` / `video-exact-sticker-cover` / `video-overlay-censor` / `video-local-lama-inpaint` |
 
 ## 常见坑（已在本流水线里规避）
 
@@ -348,3 +355,7 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
 * **AIGC 会话 30 天过期**：过期后 `GET /api/auth/me` 与 `POST /api/assets/check-hashes` 一律 401，
   本机没有任何凭据可自动重登（env / shell rc / 钥匙串都没有），`upload_assets.py` 会在密码提示处 `EOFError`。
   开工前先用 `python3 "$UP/login.py" --check` 无交互验证；失效就让人交互跑一次 `login.py` 再继续。
+
+## 可选：微信视频号发布文案
+
+用户要求配文时，验收后按 `../wechat-channels-copy/SKILL.md` 逐条查看最终成片，排除对比视频和旧版。生成草稿不依赖 AIGC 上传，不发布到微信。
