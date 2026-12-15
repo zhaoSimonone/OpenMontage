@@ -44,6 +44,15 @@ class PipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 timeline(self.job, self.spec)
 
+    def test_retime(self):
+        seg = self.spec["segments"][0]
+        seg.update(source_count=3, retime_reason="对齐倒计时结束")
+        self.assertEqual(timeline(self.job, to_spec(self.spec))[0][2], [1, 1, 2, 2, 3, 3])
+        for length, reason in [(1, "慢放"), (3, ""), (300, "越界")]:
+            seg.update(source_count=length, retime_reason=reason)
+            with self.assertRaises(ValueError):
+                timeline(self.job, self.spec)
+
     def test_half_and_rate(self):
         self.assertEqual(timeline(self.job, self.spec)[0][2], [1, 1, 2, 3, 4, 5])
         self.spec["segments"][0]["count"] = 5

@@ -29,6 +29,8 @@
 }
 ```
 
+如生成动作与原片节拍有差异，优先寻找连续合拍镜头。仅在 segments 或按同一映射渲染的 steps_only 中，可为生成段同时填 source_count 和 retime_reason，将连续源帧按 start + floor(k × source_count / count) 映射到输出。限制为原速的 0.5 至 2 倍，保留原声音轨，记录速度和风险并复看动作自然度。不得循环补帧或绕过前半段限制。
+
 上述字段合入 SKILL.md 的完整计划，替换 front/back。splice_plain 由 front/back 推导映射。steps_only 也必须提供 segments，供来源核对，不会自动再渲染一遍。未实测的贴图方案写 blocked_on。外部参数文件列入 inputs。所有输出改版用新名字。可选 review_masks 为多条 [输出起点,输出终点,x,y,w,h]，只排除实际覆盖区域，至少保留 40% 画面。贴图还原需声明 restore 数组，每项示例 {"base":"out/clean.mp4","region":[20,50,100,80],"first":0,"last":60}，last 是最后有贴图帧，base 是无贴图底板。自动带 --ref 原片执行 verify_restore。复合效果若还需遮挡，分别保留底板与贴图证据。借声仅在用户指定时用 steps_only 和 audio_reference 指明完整参考音轨。
 
 - 自定义 FFmpeg 步骤先画面后混流，-copyts 与 -itsoffset 保留实测起点，只复制音轨。各段归一化帧率后 settb=1/FPS,setpts=N 再 concat，拼完再统一时间基。-loop 1 静态贴图须 trim 到实际帧数，select 输出须 -fps_mode passthrough。勿用 -shortest。对比片也独立校验，不能只看退出码。

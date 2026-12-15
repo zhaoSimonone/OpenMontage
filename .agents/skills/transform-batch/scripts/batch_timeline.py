@@ -54,6 +54,17 @@ def timeline(job, spec):
             raise ValueError(f"输出帧 {pos} 来源不合规，前半段只能使用生成素材")
         sv = source["probe"]["video"]
         ratio = rate(sv) / rate(video)
+        if "source_count" in seg:
+            length = seg["source_count"]
+            reason = seg.get("retime_reason")
+            if (spec["recipe"] == "splice_plain" or not generated or type(length) != int
+                    or not 1 <= length <= sv["frames"] - start
+                    or not isinstance(reason, str) or not reason.strip()):
+                raise ValueError("重定时仅允许有依据、未越界的生成片段，需记录 retime_reason")
+            mapped = Fraction(length, count)
+            if not ratio / 2 <= mapped <= ratio * 2:
+                raise ValueError("生成段重定时超出 0.5 至 2 倍，请另选连续镜头")
+            ratio = mapped
         indices = [start + k * ratio.numerator // ratio.denominator for k in range(count)]
         if indices[-1] >= sv["frames"]:
             raise ValueError(f"{path} 缺源帧，需至 {indices[-1]}，只有 {sv['frames']} 帧")
