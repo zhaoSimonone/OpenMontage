@@ -17,9 +17,10 @@ spec 由 agent 依据分析结果 + 人工确认写入 job.json（见 SKILL.md�
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 import shlex
-import shutil
+import hashlib
 import subprocess
 import sys
 import time
@@ -38,6 +39,9 @@ from om_batch_common import (  # noqa: E402
     write_queue,
 )
 
+from batch_timeline import timeline
+from batch_mark_done import sha256
+
 HERE = Path(__file__).resolve().parent
 PALMIER_SKILLS = Path("/Users/macbook/Desktop/dev/code/palmier-pro/.agents/skills")
 
@@ -49,11 +53,18 @@ CENSOR_SCRIPTS = {
 }
 
 
-def step_done(job: dict, step_id: str, outputs: list[Path]) -> bool:
-    for s in job.get("steps", []):
-        if s["id"] == step_id and s.get("status") == "done":
-            return all(Path(o).exists() for o in outputs)
-    return False
+def fingerprint(job, jdir):
+    spec = job["spec"]
+    files = {s[1] for s in timeline(job, spec)} | {spec["base"]}
+    files.update(spec.get("inputs", []))
+    if spec.get("audio_reference"):
+        files.add(spec["audio_reference"])
+    for entry in spec.get("censor", []):
+        track = entry.get("args", {}).get("track_file")
+        if track:
+            files.add(track)
+    hashes = {name: sha256(jdir / name) for name in files}
+    return hashlib.sha256(json.dumps([spec, hashes], sort_keys=True).encode()).hexdigest()
 
 
 def record(job: dict, step: dict) -> None:
@@ -65,12 +76,17 @@ def record(job: dict, step: dict) -> None:
 def run_step(job: dict, jdir: Path, step_id: str, cmd: list[str], outputs: list[Path],
              dry_run: bool, force: bool, extra_env: dict | None = None) -> bool:
     outputs = [Path(o) for o in outputs]
-    if not force and step_done(job, step_id, outputs):
-        print(f"   [skip] {step_id}（已完成）")
-        return True
-    if any(o.exists() for o in outputs) and not force:
-        print(f"   [skip] {step_id}（产物已存在，未加 --force 不覆盖）: {outputs[0]}")
-        return True
+    previous = next((step for step in job.get("steps", []) if step["id"] == step_id), {})
+    paths = [str(o) for o in outputs]
+    if any(o.exists() for o in outputs):
+        if (not force and previous.get("status") == "done" and previous.get("cmd") == cmd
+                and previous.get("fingerprint") == job["render_key"]
+                and previous.get("outputs") == paths and all(o.is_file() for o in outputs)
+                and previous.get("digests") == [sha256(o) for o in outputs]):
+            print(f"   [skip] {step_id}（命令、输入、产物哈希均匹配）")
+            return True
+        print(f"   [hold] {step_id} 存在未核实或过期产物，请使用新输出名: {paths}")
+        return False
     print(f"   [run ] {step_id}: {shlex.join(cmd[:6])} …")
     if dry_run:
         return True
@@ -78,14 +94,24 @@ def run_step(job: dict, jdir: Path, step_id: str, cmd: list[str], outputs: list[
     log.parent.mkdir(parents=True, exist_ok=True)
     started = time.strftime("%Y-%m-%dT%H:%M:%S")
     env = {**env_with_ffmpeg(), **(extra_env or {})}
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=str(jdir))
+    for attempt in range(2):
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=str(jdir))
+        if (not p.returncode or attempt or not outputs or any(o.exists() for o in outputs)
+                or step_id not in {"compare", "splice_plain", "segments"}
+                or "Resource temporarily unavailable" not in p.stderr):
+            break
+        print(f"   [retry] {step_id} 资源暂不可用，等待后重试一次")
+        time.sleep(1)
     with open(log, "a", encoding="utf-8") as fh:
         fh.write(f"\n$ {shlex.join(cmd)}\n[rc={p.returncode}] {started}\n")
         fh.write(p.stdout[-20000:] + "\n" + p.stderr[-20000:] + "\n")
-    ok = p.returncode == 0 and all(o.exists() for o in outputs)
+    ok = p.returncode == 0 and all(o.exists() and (o.is_dir() or o.stat().st_size > 0) for o in outputs)
     record(job, {
         "id": step_id,
         "cmd": cmd,
+        "attempts": attempt + 1,
+        "fingerprint": job["render_key"],
+        "digests": [sha256(o) for o in outputs] if ok and all(o.is_file() for o in outputs) else [],
         "env": dict(extra_env or {}),
         "status": "done" if ok else "failed",
         "rc": p.returncode,
@@ -160,16 +186,30 @@ def build_censor_cmd(entry: dict, src: Path, out: Path) -> list[str]:
 
 
 def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
+    if dry_run:
+        job = deepcopy(job)
     spec = job.get("spec")
     if not spec or spec.get("approved") is not True:
         print(f"== {job['job_id']}: 未批准（spec.approved != true），跳过")
         return False
     jdir = job_dir(root, job["job_id"])
     outdir = jdir / "out"
-    outdir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        outdir.mkdir(parents=True, exist_ok=True)
+    if job.get("status") == "delivered":
+        print("已交付，改版请逐项合并新计划并使用新文件名")
+        return True
+    if spec.get("recipe") not in {"steps_only", "splice_plain", "segments"}:
+        raise ValueError("未知配方")
+    if Path(spec.get("output_name", "final.mp4")).name != spec.get("output_name", "final.mp4"):
+        raise ValueError("output_name 只能是文件名")
+    job["render_key"] = fingerprint(job, jdir)
     print(f"== {job['job_id']}（类型 {spec.get('task_type')} / {spec.get('variant')}）")
     job["status"] = "rendering"
-    save_job(root, job)
+    for key in ("final", "compare", "review", "visual", "delivered"):
+        job.pop(key, None)
+    if not dry_run:
+        save_job(root, job)
 
     current: Path | None = None
     ok = True
@@ -188,8 +228,15 @@ def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
         ]
         ok = run_step(job, jdir, "splice_plain", cmd, [out, report], dry_run, force)
         current = out
+    elif spec.get("recipe") == "segments":
+        current = outdir / spec["output_name"]
+        cmd = [VPY, str(HERE / "batch_timeline.py"), "--job-file", str(jdir / "job.json"),
+               "--out", str(current)]
+        ok = run_step(job, jdir, "segments", cmd, [current], dry_run, force)
     # 2) 显式步骤（贴图链 / 贴图还原链 / 其他）
     for st in spec.get("steps", []):
+        if not ok:
+            break
         cmd = [str(c) for c in st["cmd"]]
         outs = [Path(o) if Path(o).is_absolute() else (jdir / o) for o in st.get("outputs", [])]
         step_ok = run_step(job, jdir, st["id"], cmd, outs, dry_run, force, st.get("env"))
@@ -203,6 +250,8 @@ def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
 
     # 3) 遮挡链（palmier-pro）
     for i, entry in enumerate(spec.get("censor", []), 1):
+        if not ok:
+            break
         if current is None:
             print("   [FAIL] 遮挡步骤没有上游产物")
             ok = False
@@ -221,7 +270,7 @@ def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
 
     # 4) 对比视频（左 = 原视频，右 = 成片）——每个任务的固定交付物
     compare_out: Path | None = None
-    if current is not None and spec.get("compare", True) and spec.get("base"):
+    if ok and current is not None and spec.get("compare", True) and spec.get("base"):
         compare_out = outdir / f"{Path(current).stem}_对比.mp4"
         cmd = [VPY, str(HERE / "batch_compare.py"),
                "--base", str(spec["base"]), "--final", str(current), "--out", str(compare_out)]
@@ -236,33 +285,14 @@ def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
         else:
             compare_out = None
 
-    if current and current.exists():
+    if dry_run:
+        return ok
+    ok = bool(ok and current and current.is_file() and compare_out and compare_out.is_file())
+    if ok:
         job["outputs"] = sorted({*(job.get("outputs") or []), str(current)})
         job["final"] = str(current)
-        # 可选：按命名约定交付到素材文件夹（绝不覆盖已有文件）
-        # 验收闸：任何步骤失败（ok=False）都不交付——成片文件存在不等于验收通过，
-        # 曾经因为只判断文件存在而把「音画偏移 + 丢帧」的缺陷成片交付出去。
-        if spec.get("deliver_to_source") and not ok:
-            print("   [hold] 有步骤未通过（见 logs/ 与 steps[].status），本次不交付到素材文件夹")
-        elif spec.get("deliver_to_source"):
-            dest_dir = Path(spec["deliver_to_source"])
-            for src, name in ((current, spec.get("deliver_name", current.name)),
-                              (compare_out, spec.get("compare_deliver_name")
-                               or f"{Path(current).stem}_对比.mp4")):
-                if src is None:
-                    continue
-                dest = dest_dir / name
-                if dest.exists():
-                    print(f"   [warn] 交付目标已存在，不覆盖: {dest}")
-                elif not dry_run:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dest)
-                    job.setdefault("delivered", [])
-                    if isinstance(job["delivered"], str):
-                        job["delivered"] = [job["delivered"]]
-                    job["delivered"].append(str(dest))
-                    print(f"   [交付] {dest}")
-    job["status"] = "rendered" if ok else "blocked"
+        print(f"   [候选] {current}（验收后用 batch_deliver.py 交付）")
+    job["status"] = "rendered" if ok else "hold"
     if not ok:
         job.setdefault("needs_confirm", []).append("渲染失败：见 logs/ 与 steps[].status")
     save_job(root, job)
@@ -274,7 +304,7 @@ def main() -> int:
     ap.add_argument("--root", required=True, type=Path)
     ap.add_argument("--job", action="append", default=[])
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--force", action="store_true", help="重跑已完成步骤并覆盖产物")
+    ap.add_argument("--force", action="store_true", help="禁用缓存，已有产物仍不得覆盖，请用新文件名")
     args = ap.parse_args()
     root = args.root.expanduser().resolve()
 
@@ -300,9 +330,21 @@ def main() -> int:
     approved = [j for j in approved if j["job_id"] not in blocked]
     if not approved:
         print("没有已批准的任务（需要先写 spec 并把 approved 设为 true）")
-        return 1 if blocked else 0
-    results = {j["job_id"]: render_job(root, j, args.dry_run, args.force) for j in approved}
-    write_queue(root)
+        return 1 if blocked or args.job else 0
+    results = {}
+    for job in approved:
+        jid = job["job_id"]
+        try:
+            results[jid] = render_job(root, job, args.dry_run, args.force)
+        except Exception as exc:
+            results[jid] = False
+            print(f"[hold] {jid}: {exc}", file=sys.stderr)
+            if not args.dry_run:
+                job["status"] = "hold"
+                job.setdefault("needs_confirm", []).append(str(exc))
+                save_job(root, job)
+    if not args.dry_run:
+        write_queue(root)
     bad = [k for k, v in results.items() if not v]
     print(f"完成 {len(results) - len(bad)}/{len(results)}" + (f"，失败: {bad}" if bad else ""))
     return 1 if (bad or blocked) else 0

@@ -15,11 +15,14 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
+import tempfile
+from fractions import Fraction
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from om_batch_common import FFMPEG, env_with_ffmpeg, probe  # noqa: E402
+from om_batch_common import FFMPEG, audio_md5, env_with_ffmpeg, probe  # noqa: E402
 
 # drawtext 需要字体文件；优先中文字体，找不到就退回 ASCII 标签
 FONTS = [
@@ -55,16 +58,17 @@ def main() -> int:
     if not bv:
         print(f"基准视频无视频流: {args.base}", file=sys.stderr)
         return 2
-    # ref = 决定画布尺寸 / 帧数 / 帧率 / 起始偏移的一侧；audio_input = 音轨来自哪一路
-    ref, audio_input, audio_src = bv, "0:a:0", args.base
+    # ref 决定画布尺寸、帧数、帧率、起始偏移和音轨
+    ref, audio_src = bv, args.base
     if args.pair_to == "final":
         fv = probe(args.final, count_frames=True).get("video") or {}
         if not fv:
             print(f"成片无视频流: {args.final}", file=sys.stderr)
             return 2
-        ref, audio_input, audio_src = fv, "1:a:0", args.final
+        ref, audio_src = fv, args.final
     W, H, N = ref["width"], ref["height"], ref["frames"]
-    fps = ref.get("r_frame_rate") or str(ref["fps"])
+    fps = ref.get("avg_frame_rate") or ref.get("r_frame_rate") or str(ref["fps"])
+    timebase = 1 / Fraction(fps)
     # 单侧宽度取偶数，避免 hstack 后色度栅格错位
     W2 = (W // 2) // 2 * 2
     H2 = (H // 2) // 2 * 2
@@ -78,7 +82,7 @@ def main() -> int:
               f"fontcolor=white:{box}") if font else \
              (f",drawtext=text='{ascii_label}':x=24:y=24:fontsize={fs}:fontcolor=white:{box}")
         # 按帧序号重排 PTS：左右两侧必须严格按帧号配对，不能依赖各自的容器起始偏移
-        return (f"setpts=N/FRAME_RATE/TB,"
+        return (f"settb={timebase},setpts=N,"
                 f"scale={W2}:{H2}:force_original_aspect_ratio=decrease,"
                 f"pad={W2}:{H2}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{dt}")
 
@@ -88,28 +92,34 @@ def main() -> int:
 
     # 还原 ref 的视频起始偏移，保持与复用音轨的 A/V 关系
     start = float(ref.get("start_time") or 0.0)
-    shift = f"setpts=PTS+{start:.6f}/TB," if start > 0.001 else ""
-
     fc = (f"[0:v]{side('原视频', 'ORIGINAL')}[l];"
           f"[1:v]{side('成片', 'RESULT')}[r];"
-          f"[l][r]hstack=inputs=2,{shift}{counter}[v]")
-
+          f"[l][r]hstack=inputs=2,settb={timebase},setpts=N,{counter}[v]")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [FFMPEG, "-y", "-v", "error", "-i", args.base, "-i", args.final,
-           "-filter_complex", fc, "-map", "[v]"]
-    has_audio = bool((probe(audio_src).get("audio") or {}).get("sample_rate"))
-    if has_audio:
-        cmd += ["-map", audio_input, "-c:a", "copy"]
-    cmd += ["-fps_mode", "passthrough", "-frames:v", str(N),
-            "-c:v", "libx264", "-preset", args.preset, "-crf", str(args.crf),
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
-    import subprocess
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env_with_ffmpeg())
-    if p.returncode != 0:
-        print(p.stderr[-3000:], file=sys.stderr)
-        return p.returncode
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        video = str(Path(tmp) / "video.mp4")
+        for cmd in (
+            [FFMPEG, "-v", "error", "-reinit_filter", "0", "-i", args.base,
+             "-reinit_filter", "0", "-i", args.final, "-filter_complex", fc,
+             "-map", "[v]", "-an", "-r", fps, "-fps_mode", "cfr",
+             "-enc_time_base", str(timebase), "-frames:v", str(N),
+             "-c:v", "libx264", "-preset", args.preset, "-crf", str(args.crf),
+             "-pix_fmt", "yuv420p", video],
+            [FFMPEG, "-v", "error", "-n", "-copyts", "-itsoffset", str(start),
+             "-i", video, "-i", audio_src, "-map", "0:v", "-map", "1:a:0?",
+             "-c", "copy", "-movflags", "+faststart", str(out)],
+        ):
+            p = subprocess.run(cmd, capture_output=True, text=True, env=env_with_ffmpeg())
+            if p.returncode:
+                print(p.stderr[-3000:], file=sys.stderr)
+                return p.returncode
     ov = probe(str(out), count_frames=True).get("video") or {}
+    if (ov.get("frames") != N or abs(ov["fps"] - ref["fps"]) >= .01
+            or abs(ov["start_time"] - start) >= .005
+            or audio_md5(audio_src) != audio_md5(out)):
+        print(f"对比视频规格或音轨不一致: {ov} / {ref}", file=sys.stderr)
+        return 1
     print(f"对比视频: {out}  {ov.get('width')}x{ov.get('height')} "
           f"{ov.get('frames')} 帧 @ {ov.get('r_frame_rate')}（基准 {N} 帧 @ {fps}）"
           + ("" if ov.get("frames") == N else "  [警告] 帧数与基准不一致"))

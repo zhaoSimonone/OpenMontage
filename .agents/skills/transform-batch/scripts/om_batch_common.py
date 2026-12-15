@@ -32,7 +32,7 @@ SCHEMA = "om-transform-batch/1"
 
 # 产物/派生文件的文件名特征（命中即不参与角色判定）
 OUTPUT_PATTERNS = [
-    r"^对比", r"_with_audio", r"_贴图版", r"_放大\d+%", r"_加宽\d+%", r"圣光",
+    r"^对比", r"_剪辑成片", r"_with_audio", r"_贴图版", r"_放大\d+%", r"_加宽\d+%", r"圣光",
     r"_v\d+\.mp4$", r"_局部修复", r"_修复前后对比", r"^out", r"^final",
 ]
 DERIVED_PATTERNS = [r"静音版", r"_帧\.mp4$", r"^变装前_", r"^变装后_"]
@@ -106,6 +106,7 @@ def probe(path: str | Path, count_frames: bool = False) -> dict:
             "width": int(v.get("width", 0) or 0),
             "height": int(v.get("height", 0) or 0),
             "fps": round(_frac(v.get("avg_frame_rate") or v.get("r_frame_rate")), 4),
+            "avg_frame_rate": v.get("avg_frame_rate"),
             "r_frame_rate": v.get("r_frame_rate"),
             "frames": int(frames) if frames and str(frames).isdigit() else None,
             "duration": _frac(v.get("duration")),

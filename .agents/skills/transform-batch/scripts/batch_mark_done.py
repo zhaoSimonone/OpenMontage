@@ -67,12 +67,20 @@ def eligible(root, job, receipt):
             or receipt.get("sizeBytes") != final.stat().st_size
             or receipt.get("sha256") != sha256(final)):
         raise ValueError("当前成片与已核验的 AIGC 回执不符")
+    if job.get("render_key"):
+        review = job.get("review") or {}
+        if (job.get("status") != "delivered" or review.get("pass") is not True
+                or review.get("sha256") != receipt["sha256"]
+                or (job.get("visual") or {}).get("sha256") != receipt["sha256"]
+                or review.get("compare_sha256") != sha256(comparison)):
+            raise ValueError("成片或对比视频未通过本版验收")
     return old, marked
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--job", help="仅标记本次核验的任务")
     parser.add_argument("--apply", action="store_true", help="执行标记；默认只查验")
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
@@ -86,6 +94,8 @@ def main():
     directories, failures = {}, 0
     for job in jobs:
         jid = job["job_id"]
+        if args.job and args.job != jid:
+            continue
         if jid not in assets or job.get("skip") or job.get("status") == "hold":
             print(f"[跳过] {jid}：无可用回执或任务仍暂缓")
             continue
@@ -106,7 +116,7 @@ def main():
             if updated != job:
                 write_json(job_dir(root, job["job_id"]) / "job.json", updated)
         files = [*batch.glob("plans/*.json"), receipt_file, batch / "upload_manifest.json",
-                 batch / "upload_preflight.json"]
+                 batch / "upload_preflight.json", batch / "preflight.json"]
         for path in files:
             if path.is_file():
                 previous = read_json(path)
@@ -115,7 +125,7 @@ def main():
                     write_json(path, updated)
         write_queue(root)
     print(f"满足标记条件 {len(directories)} 个，暂缓 {failures} 个")
-    return int(bool(failures))
+    return int(bool(failures) or bool(args.job and not directories))
 
 
 if __name__ == "__main__":

@@ -159,7 +159,7 @@ def scan_folder(folder: Path, root: Path, force: bool) -> dict | None:
     }
     if existing:
         for k in ("status", "task_type", "task_type_source", "task_type_basis", "spec", "steps",
-                  "outputs", "final", "delivered", "review", "analysis",
+                  "outputs", "final", "compare", "delivered", "review", "visual", "render_key", "analysis",
                   "plan", "plan_approved", "plan_overrides", "decisions", "skip"):
             if existing.get(k) not in (None, [], {}):
                 job[k] = existing[k]

@@ -211,3 +211,18 @@ Output: a new `source_粉色韩文圣光.mp4` with `--sticker-look korean --stic
 ## Windows (win32) platform notes
 
 The script is cross-platform Python, but FFmpeg and ffprobe are external executables. On Windows, install them and pass the real paths instead of the Homebrew ones, for example `--ffmpeg "C:/ffmpeg/bin/ffmpeg.exe" --ffprobe "C:/ffmpeg/bin/ffprobe.exe"`. Run it as `python scripts/blur_censor.py ...` — the Windows launcher is usually `python`, not `python3`. There are no bash-only constructs inside the script itself.
+
+## Optional panel-edge tracking
+
+`scripts/track_panel.py` extracts a track from a colour component extending below a garment opening. It is an optional geometric HSV heuristic, not a semantic detector; use it only for **one continuous shot** with a suitable visible component and review every annotated frame before compositing. Split at cuts or changes in framing. A plausible but wrong colour component can still be selected, so success does not establish coverage.
+
+```bash
+python3 scripts/track_panel.py --input /path/to/source.mp4 \
+  --output /tmp/panel-track.json --evidence /tmp/panel-evidence \
+  --start-frame 0 --end-frame 146 --roi 485,1210,365,582 \
+  --hsv-low 0,25,95 --hsv-high 32,140,255 --smooth 0.55
+```
+
+Frame bounds are source frame indices, start inclusive and end exclusive. Output rows are `[relative_frame,x,y,width,height]` and can be passed as `--track-file` to `blur_censor.py` for the exact same frame interval. `--roi` is `x,y,width,height`; `--light-offset X,Y` shifts the centre horizontally and from the opening vertically, `--radius RX,RY` sets box half-size, and `--smooth` is the current-frame weight (1 disables smoothing). `--kernel`, `--min-area`, `--min-bottom`, `--row-min`, `--sample-offset`, `--scale-origin` and `--scale-divisor` tune the component and opening geometry; see `--help`. HSV uses OpenCV ranges H 0–179, S/V 0–255. Defaults reflect the original 1008×1792 shot, not a general-purpose calibration.
+
+The evidence directory must be new. It contains each source frame with selected component in green, ROI in blue, track box and centre in red, plus `report.json` with raw and smoothed centres and geometry. Detection or decoding failure exits nonzero, saves a report (and a failure frame when available), and does not produce a completed track. The output path must not already exist. Inspect all evidence for wrong component selection, occlusion, jumps, and coverage; retune or split the shot on failure. Do not interpret a complete track as proof that the resulting light conceals the target: inspect the rendered result as described above.

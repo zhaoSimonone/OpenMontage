@@ -44,7 +44,7 @@ FRAME_BYTES_PER_PLANE = None
 
 def decoder(path: str, w: int, h: int, fps: float, start: int):
     """流式产出 yuv420p 帧（bytes: Y + U + V）。从 start 帧开始（select 按解码帧号）。"""
-    vf = f"select='gte(n\\,{start})',scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h},setsar=1"
+    vf = f"select='gte(n\\,{start})',scale={w}:{h}:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv:flags=bicubic,crop={w}:{h},setsar=1"
     cmd = [
         FFMPEG, "-v", "error", "-i", path, "-vf", vf, "-fps_mode", "passthrough",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",

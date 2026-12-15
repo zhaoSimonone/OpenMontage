@@ -8,18 +8,9 @@
 
 ---
 
-## 0. 模型分工（省钱的关键，别搞反）
+## 0. 当前执行方式
 
-| 阶段 | 模型 | 说明 |
-|---|---|---|
-| 扫描后判读、出计划、看图定切点/贴图、质检、下结论 | `minimax/MiniMax-M4`（父代理） | 需要看图 + 多种约束同时成立，判错代价高 |
-| 跑 `batch_render.py` / `batch_compare.py`、看日志、续跑、上传 AIGC | `minimax/MiniMax-M3.1-Flash` 子代理 | 纯脚本调度 + 取证。**必须显式给 `effort: "default"`** |
-| 方案确认、标 `done-` 授权、库内元数据改写 | 人 | 硬闸门，见 §7 |
-
-子代理的硬约束（写进 prompt）：只跑脚本、只读日志、把原文带回；**不得改计划、不得批准/驳回、不得重命名文件夹、不得删除文件、不得碰其他任务**；
-发现计划有问题就停下报告。不要打印 COS 密钥 / 密码 / 完整 Cookie / 带签名的 URL（`thumbUrl`/`src`/`streamUrl`/`directUrl`）。
-
----
+先读 SKILL.md 和 [执行约定](references/execution.md)。本页保留历史案例及排错方法。当前模型可在用户授权后调度 Terra，队列与回执串行写入，授权范围内自主继续。上传、额外改名和清理按用户授权执行。
 
 ## 1. 环境（每个 bash 调用都是新 shell，export 不跨调用）
 
@@ -36,7 +27,7 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 
 调用 batch_* 脚本时带上 `OM_FFMPEG=$FF OM_FFPROBE=$FP`。AIGC 脚本**不要**设 `AIGC_SHELF_URL/EMAIL/PASSWORD`，
 会话文件默认解析 `~/.config/aigc-workbench/aigc-shelf-session.json`（不是 `~/.config/aigc-shelf-session.json`）。
-删除文件只能用 `"/Users/macbook/.minimax/bin/mavis-trash" -- <target>`（可恢复）。
+未授权不得清理。
 
 > **AIGC 会话 30 天 TTL**：过期后所有接口 401，本机没有任何凭据能自动重登（`upload_assets.py` 会在密码提示处
 > `EOFError`）。每批开工前先跑 `python3 "$UP/login.py" --check`；失效就让人交互跑一次 `login.py`。
@@ -53,17 +44,17 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 |---|---|---|---|---|
 | 1 | scan 建队列 | `$VPY $S/batch_scan.py --root "$ROOT"` | `_batch/<slug>/job.json`、`queue.md/json` | 脚本；`done-` 目录自动跳过（`--include-done` 才扫） |
 | 2 | analyze 全量分析 | `$VPY $S/batch_analyze.py --root "$ROOT"` | `job.json.analysis` + `qa/*_dense.jpg`、`qa/*_full_f*.png` | 脚本（无副作用） |
-| 3 | plan 出剪辑计划 | 看 `qa/` 图 → 写 `_batch/plans/<slug>.json` → `batch_plan.py --root "$ROOT" --check --job <slug>` → 去掉 `--check` 合并 | `plans/<slug>.json`、`_batch/plan.md`、`job.json.plan/spec` | **M4**；校验失败就改计划，别改脚本 |
-| 4 | **一页方案表** | 在回复正文里输出（见 §3.1） | 给人看的表 | **M4** → **人确认** |
-| 5 | approve 写回 | `batch_board.apply_decisions(root, {job: {"approve": True, "notes": ..., "answers": {...}}})` + `write_board(root, serve=True)` | `spec.approved=true`、审批台刷新 | **M4 代执行，人已授权**；`open_questions` 必须逐题作答、`blocked_on` 必须为空 |
-| 6 | render 执行 | `$VPY $S/batch_render.py --root "$ROOT" --job <slug>`（先 `--dry-run`） | `chain/`、`out/`、`logs/`、交付到素材文件夹的成片 + 对比视频 | **M3.1-Flash 子代理**；`spec.approved !== true` 一律拒绝执行 |
-| 7 | **一页检查表** | 数值复核 + 抽帧目视（见 §3.2） | 给人看的表 | **M4**；不通过就回到 3 改计划 |
-| 8 | upload 上传 AIGC | 写 `/tmp/manifest_<x>.json` → `$VPY $UP/upload_assets.py --manifest ... --parent-asset-id <UUID> "<绝对路径>"` → 回读 | 素材 ID | 清单由 **M4** 写，上传由**子代理**跑 |
-| 9 | 标 `done-` | `cp -p job.json job.json.bak_before_done` → `mv` → 同步路径 → 刷新总览页 | `done-<slug>/` | **必须人授权**（硬规则禁止自动重命名） |
+| 3 | plan 出剪辑计划 | 看 `qa/` 图 → 写 `_batch/plans/<slug>.json` → `batch_plan.py --root "$ROOT" --check --job <slug>` → 去掉 `--check` 合并 | `plans/<slug>.json`、`_batch/plan.md`、`job.json.plan/spec` | 主会话；校验失败就改计划，别改脚本 |
+| 4 | **一页方案表** | 在回复正文里输出（见 §3.1） | 给人看的表 | 主会话 → 按用户批准范围执行 |
+| 5 | approve 写回 | `batch_board.apply_decisions(root, {job: {"approve": True, "notes": ..., "answers": {...}}})` + `write_board(root, serve=True)` | `spec.approved=true`、审批台刷新 | **主会话代执行，人已授权**；`open_questions` 必须逐题作答、`blocked_on` 必须为空 |
+| 6 | render 执行 | `$VPY $S/batch_render.py --root "$ROOT" --job <slug>`（先 `--dry-run`） | `chain/`、`out/`、`logs/`、工作区候选片和对比视频 | 执行模型；`spec.approved !== true` 一律拒绝执行 |
+| 7 | 验收、交付 | batch_review.py → 全帧目视 → batch_deliver.py | 两个文件和检查表 | 任一失败则 hold |
+| 8 | 可选上传 | batch_shelf.py | 回读记录 | 先获上传授权 |
+| 9 | 标 done- | batch_mark_done.py --job "$JOB" --apply | 同步路径与刷新进度 | 只处理已验证回执 |
 
 审批台：`$VPY $S/batch_board.py --root "$ROOT" --serve --port 8765`；成片总览页：`$VPY $S/batch_gallery.py --root "$ROOT"`
 （默认隐藏 `done-`，`--show-done` 显示全部，`--exclude <job_id>` 临时排除）。
-`batch_review.py --root "$ROOT"` 会另写 `_batch/review.md`（含 `done-` 候选）与 `qa/review_card.jpg`；本次实战没有跑它，验收靠计划自带的 `verify` 步骤 + 人工检查表。
+`batch_review.py --root "$ROOT"` 会另写 `_batch/review.md`（含 `done-` 候选）与 `qa/review_card.jpg`。
 
 **通过 / 不通过的闸门（不能跳）**
 
@@ -111,8 +102,8 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 4. 成片**只编码一次**；合成源必须是源文件直解的 rawvideo / 无损 PNG，**分析帧（JPG/缩略）绝不能当合成源**。
 5. 不覆盖任何已有文件；交付同名只 warn 不覆盖，要替换必须先把旧文件移入回收站。
 6. `spec.approved !== true` 一律不执行；`spec` 只能由「计划 + 页面批准」产生，agent 不得直接把 `approved` 写成 true。
-7. 禁止静默取舍：素材不够、场景不一致、穿插剪辑、身份可能泄漏、贴图装不下 → 进 `open_questions` 或 `risks`，不替用户选。
-8. **绝不自动重命名文件夹**；`done-` 只在 `_batch/review.md` 列候选，等人确认。
+7. 禁止静默取舍：素材不够、场景不一致、穿插剪辑、身份可能泄漏、贴图装不下 → 进 `open_questions` 或 `risks`，授权内自行处理并记录依据。
+8. 上传并回读通过后按既有授权标记 done-，不动其他目录。
 9. 贴图 ROI 必须**实测**（时间中值 + 暗像素∪纯白像素包围盒），不要目测估；ROI 宽高必须**偶数**（奇数会让 ffmpeg `crop` 静默丢帧）。
 10. 贴图层参数先在 `chain_try/` 试跑并目视验证图版，通过再进正式 `chain/`（历史实测有 4 个标题贴坏且 rc=0、照样交付）。
 
@@ -127,7 +118,7 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 2. 交付的对比视频其实是旧版本 → 同上，`compare` 步骤 id 撞名被跳过。修法：换 id，或用 `batch_compare.py` 单独重生成。
 3. `plan.final_output` 为空 → `batch_render` 把验收 JSON 当成片。**每个计划都要写 `final_output`**（类型 3 一般是 `chain/final_restore.mp4`）。
 4. `blocked_on` 与 `steps` 必须同时改：清掉 `blocked_on` 却不补 `steps`，`batch_plan.py:110` 直接报错。
-5. `batch_plan.py` **不带 `--job` 会重置所有已批准任务的批准** → 一律带 `--job`。
+5. `batch_plan.py` 旧版不带 --job 会重置整批批准，新版拒绝该操作 → 一律带 `--job`。
 6. 文件夹改名后，旧路径会随「重新合并计划」回来；`batch_gallery` 按 `spec.deliver_to_source` 取文件，路径不同步就报「文件缺失」。
    修法：改完名同步路径（见 §6 的全量同步脚本），并注意 `folder_name` 保持原名、只换路径。
 
@@ -165,7 +156,7 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 
 21. 问卷卡片用户看不到 → 每个问题都要在回复正文里用文字讲清（选项 + 推荐 + 依据），再配合卡片。
 22. 清理前先查引用：把 `job.json` / 计划里出现的路径按 JSON 路径分类，**执行链（`steps`/`spec.steps`/`outputs`/`final`）里的引用不能删**，只在 `decisions`/`risks`/`notes` 文字里的可以删（本次 99 处全在文字里）。
-23. 报告里不输出带签名的 `thumbUrl` 等字段；不声称「质量已验证」——子代理只负责执行与取证，结论由 M4 下。
+23. 报告里不输出带签名的 `thumbUrl` 等字段；不声称「质量已验证」——子代理只负责执行与取证，结论由主会话复核。
 24. 素材被外部批量改名（文件名被清洗）再标 `done-` 之后，记录里有**两类**路径要同步：值（`folder` /
     `inputs` / `plan` / `spec` / `delivered` + `plans/*.json`）和**键**（`analysis.per_input` /
     `clip_ranges` / `audio.fingerprint_corr`）。用 `batch_sync_paths.py` → `batch_rekey_analysis.py`
@@ -188,7 +179,7 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 # 扫描 / 分析（--job 可只处理指定任务，可重复）
 $VPY $S/batch_scan.py --root "$ROOT"
 $VPY $S/batch_analyze.py --root "$ROOT"
-$VPY $S/batch_review.py --root "$ROOT"          # 可选：验收卡 + review.md（含 done- 候选）
+$VPY $S/batch_preflight.py --root "$ROOT"
 
 # 只校验 / 合并计划（务必带 --job）
 OM_FFMPEG=$FF OM_FFPROBE=$FP $VPY "$S/batch_plan.py" --root "$ROOT" --check --job "<job_id>"
@@ -211,93 +202,10 @@ OM_FFMPEG=$FF OM_FFPROBE=$FP $VPY "$S/batch_render.py" --root "$ROOT" --job "<jo
 # 重新生成左右对比视频（base 决定帧数/音轨；成片更短或音轨重定时时用 --pair-to final）
 OM_FFMPEG=$FF OM_FFPROBE=$FP $VPY "$S/batch_compare.py" --base "<原片>" --final "<成片>" --out "<对比.mp4>"
 
-# 总览页（默认隐藏 done-）
-OM_FFMPEG=$FF OM_FFPROBE=$FP $VPY "$S/batch_gallery.py" --root "$ROOT"
-
-# 上传（parentAssetIds 只能走 CLI；manifest 支持 name/tags/folder/characterName/source/sourceUrl）
-$VPY "$UP/upload_assets.py" --manifest /tmp/manifest_xx.json --parent-asset-id "<UUID>" "<绝对路径.mp4>"
-
-# 库内元数据修正（先预览再 --confirm）
-$VPY "$ORG/organize_assets.py" apply --plan /tmp/organize_xx.json
-$VPY "$ORG/organize_assets.py" apply --plan /tmp/organize_xx.json --confirm
-
-# 标 done-（需人授权）：先备份，再改名，再同步路径
-cp -p "$ROOT/_batch/<job_id>/job.json" "$ROOT/_batch/<job_id>/job.json.bak_before_done"
-mv "$ROOT/<job_id>" "$ROOT/done-<job_id>"
+$VPY "$S/batch_review.py" --root "$ROOT" --job "$JOB"
+# 目视合格且授权交付后
+$VPY "$S/batch_deliver.py" --root "$ROOT" --job "$JOB" --visual-pass --visual-sha256 "$REVIEW_SHA" --notes "$VISUAL_NOTES"
+$VPY "$S/batch_progress.py" --root "$ROOT"
 ```
 
-**改名后的记录同步**（先 dry-run 看映射，再 `--apply`；两个脚本顺序不能反）：
-
-```bash
-$VPY "$S/batch_sync_paths.py" --root "$ROOT" --apply      # 值：folder/inputs/plan/spec/delivered + plans/*.json
-$VPY "$S/batch_rekey_analysis.py" --root "$ROOT" --apply  # 键：analysis.per_input / clip_ranges / fingerprint_corr
-# 校验：除 job.steps[].cmd 外没有失效绝对路径；per_input 的键集合 == inputs[].path 集合
-```
-
-**改名后的路径全量同步**（每个文件先备份；长路径优先替换，避免 `A` 是 `A-B` 前缀时误伤；`folder_name` 不动）：
-
-```bash
-$VPY - "$ROOT" <<'PY'
-import sys, json, shutil
-from pathlib import Path
-root = Path(sys.argv[1]).resolve(); b = root / "_batch"
-pairs = []
-for jd in sorted(p for p in b.iterdir() if p.is_dir() and (p / "job.json").exists()):
-    job = json.loads((jd / "job.json").read_text(encoding="utf-8"))
-    fn = job.get("folder_name") or job["job_id"]
-    if not (root / ("done-" + fn)).exists():          # 只收已经标 done- 的任务
-        continue
-    old = str(root / fn)
-    if old in (jd / "job.json").read_text(encoding="utf-8"):
-        pairs.append((old, str(root / ("done-" + fn)), job["job_id"]))
-pairs.sort(key=lambda x: -len(x[0]))                  # 长路径优先
-changed = 0
-for old, new, jid in pairs:
-    for t in (b / jid / "job.json", b / "plans" / (jid + ".json")):
-        if not t.exists():
-            continue
-        txt = t.read_text(encoding="utf-8")
-        if old not in txt:
-            continue
-        bak = t.with_name(t.name + ".bak_before_pathsync")
-        if not bak.exists():
-            shutil.copy2(t, bak)
-        t.write_text(txt.replace(old, new), encoding="utf-8")
-        changed += txt.count(old)
-q = b / "queue.json"
-if q.exists():
-    qbak = q.with_name("queue.json.bak_before_pathsync")
-    if not qbak.exists():
-        shutil.copy2(q, qbak)
-    qtxt = q.read_text(encoding="utf-8")
-    for old, new, _ in pairs:
-        qtxt = qtxt.replace(old, new)
-    q.write_text(qtxt, encoding="utf-8")
-print("同步任务数", len(pairs), "替换处数", changed)
-PY
-# 之后校验：残留旧路径 0、done-done- 0、JSON 全可解析、
-# 抽 1–2 个任务 batch_render --dry-run 不再报「素材文件夹不存在」
-```
-
----
-
-## 7. 不自动化、必须人拍板的事
-
-- **方案确认**（一页方案表）与 **标 `done-`**（含是否全量同步旧路径）。
-- 切点 C、贴图盘点、身份泄漏、取用区间、冲突取舍：agent 给依据 + 选项，人定。
-- 库内元数据改写：除用户明确指定的写法外不改；改完必须回读并如实汇报。
-- 清理体积（`chain_try/`、旧备份）：先查引用再删，且只用 `mavis-trash`。
-
----
-
-## 8. 一页自检清单（每次跑完对照）
-
-- [ ] 方案表与检查表都写在回复正文里，路径是当前有效路径
-- [ ] 每个计划都有 `final_output`；`blocked_on` 为空；`open_questions` 已逐题作答
-- [ ] 步骤 id 没有沿用旧链的同名 id
-- [ ] 成片帧数/帧率/分辨率/起始偏移与基准一致；音轨 MD5 一致；解码零告警
-- [ ] 帧映射在**交付文件**上复测过（不是只在滤镜链上测）
-- [ ] 目视看过抽帧拼图（身份泄漏、贴图、变形、开头是否蓝发）
-- [ ] **不通过的任务没有上传、没有标 `done-`，仍留在总览页**
-- [ ] 上传前查重 + 库内近似素材感知比对；上传后回读 name/folder/tags 集合/characterName/parentAssetIds
-- [ ] 标 `done-` 有用户授权、有 `job.json.bak_before_done`、路径已同步、总览页已刷新且 0 条「文件缺失」
+上传和回读见 [单条上架](references/shelf.md)。完成后仅对通过回读的任务运行 batch_mark_done.py 并刷新进度。未授权不得外发。

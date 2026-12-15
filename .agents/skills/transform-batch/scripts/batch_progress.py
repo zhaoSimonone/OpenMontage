@@ -94,12 +94,12 @@ def collect(root: Path):
             "spec": spec,
             "plan": plan,
             "dir": jd,
-            "completed_at": job_completed_at(job),
+            "completed_at": job_completed_at(job) if job.get("delivered") else None,
             "approved": bool(spec.get("approved")),
             "rendered": bool(job.get("final")) or (job.get("status") in ("rendered", "delivered")),
             "delivered": bool(job.get("delivered")),
             "skipped": bool(job.get("skip")),
-            "type": spec.get("task_type") or plan.get("task_type") or 3,
+            "type": spec.get("task_type") or plan.get("task_type") or job.get("task_type") or "待定",
             "variant": spec.get("variant") or plan.get("variant") or "",
             "headline": plan.get("headline") or "",
             "renamed": bool(str(job.get("folder") or "").rsplit("/", 1)[-1].startswith("done-")),
@@ -166,7 +166,7 @@ table{width:100%;border-collapse:collapse;background:var(--card);border:1px soli
 th{font-size:12.5px;color:var(--muted);font-weight:500;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:12px;border-bottom:1px solid var(--line-soft);vertical-align:top;font-size:13px}
 tbody tr:last-child td{border-bottom:none}
-td.name{font-weight:600;min-width:104px;white-space:nowrap}
+td.name{font-weight:600;min-width:104px;max-width:220px;overflow-wrap:anywhere}
 td.name .sub2{display:block;color:var(--muted);font-weight:400;font-size:12px;margin-top:2px;white-space:normal}
 td.done{color:var(--body);white-space:nowrap;font-variant-numeric:tabular-nums;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:12px}
 td.how{color:var(--body);min-width:220px}
@@ -197,6 +197,7 @@ td.note{color:var(--muted);min-width:150px}
 .paths li{margin:0 0 6px}
 footer{margin-top:44px;padding-top:16px;border-top:1px solid var(--line);color:var(--dim);font-size:12.5px}
 @media (max-width:820px){
+ table,tbody{display:block;width:100%}
  .wrap{padding:20px 16px 48px}
  .steps{grid-template-columns:repeat(2,1fr)}
  .bench{grid-template-columns:1fr 60px;gap:6px 10px}
@@ -207,7 +208,7 @@ footer{margin-top:44px;padding-top:16px;border-top:1px solid var(--line);color:v
  tbody tr:last-child{border-bottom:none}
  td{border:none;padding:3px 0;display:flex;gap:10px}
  td::before{content:attr(data-label);flex:none;width:74px;color:var(--dim);font-size:12px}
- td.name{font-size:14px;white-space:normal;overflow-wrap:anywhere;min-width:0}
+ td.name{font-size:14px;white-space:normal;overflow-wrap:anywhere;min-width:0;max-width:none}
  td.done{white-space:normal}
  td.how,td.qa,td.note{min-width:0}
  /* 备注格里是「标签 + 文字 + <br> + AIGC id」混排：手机端若仍是 flex，三者会被挤成三列，
@@ -255,7 +256,12 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
     delivered = [j for j in jobs if j["delivered"]]
     skipped = [j for j in jobs if j.get("skipped")]
     approved = [j for j in jobs if j["approved"]]
-    upl = [j for j in jobs if j["id"] in up]
+    planned = sum(bool(j["plan"]) for j in jobs)
+    reviewed = sum((j["job"].get("review") or {}).get("pass") is True for j in jobs)
+    up = {j["id"]: up[j["id"]] for j in delivered if j["id"] in up and
+          (not j["job"].get("render_key") or
+           (j["job"].get("review") or {}).get("sha256") == up[j["id"]].get("sha256"))}
+    upl = list(up)
     renamed = sum(1 for j in jobs if j.get("renamed"))
     # 收尾状态看盘上事实：chain/ 里的大件中间产物（底板/LaMa 板/ffv1 取帧片/遮罩）还在就是「待清理」
     heavy = 0
@@ -298,15 +304,19 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
     A('<section><h2>流水线阶段</h2>')
     A(f'<p class="h2note">{esc(notes.get("pipeline_note") or "每个阶段的完成度由 job.json 状态自动统计。")}</p>')
     A('<div class="steps">')
+    def stage(name, count, label):
+        state = "done" if n and count == n else "now" if count else "wait"
+        return {"t": name, "d": f"{count}/{n} {label}", "s": state}
+
     stages = notes.get("stages") or [
-        {"t": "扫描建队列", "d": f"{n} 个任务", "s": "done"},
-        {"t": "出剪辑计划", "d": f"{len(notes.get('planned') or []) or n} 份计划", "s": "done"},
-        {"t": "合并 + 批准", "d": f"{len(approved)}/{n} 已批准", "s": "done"},
-        {"t": "渲染", "d": f"{len(done)}/{n} 完成", "s": "done"},
-        {"t": "验收", "d": f"{len(done)}/{n} 通过", "s": "done"},
-        {"t": "上传 AIGC", "d": f"{len(upl)}/{n} 已入库", "s": "done" if len(upl) == n else "now"},
-        {"t": "收尾", "d": f"{renamed}/{n} 已改名 · {cleanup_state}",
-         "s": "done" if renamed == n and n and heavy == 0 else "now"},
+        stage("扫描建队列", n, "个任务"),
+        stage("出剪辑计划", planned, "份计划"),
+        stage("合并 + 批准", len(approved), "已批准"),
+        stage("渲染", len(done), "已渲染"),
+        stage("机器验收", reviewed, "通过"),
+        stage("目视及交付", len(delivered), "已交付"),
+        stage("上传 AIGC", len(upl), "已入库"),
+        stage("收尾", renamed, "已标记"),
     ]
     for st in stages:
         s = st.get("s", "done")
@@ -353,9 +363,13 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
         if j.get("skipped"):
             st, tags = "skip", tag("已跳过", "wait")
         else:
-            st = "ok" if j["rendered"] else ("run" if j["approved"] else "wait")
+            st = "ok" if j["delivered"] else "run"
             tags = tag("已交付" if j["delivered"] else ("已渲染" if j["rendered"] else "待渲染"),
                        "ok" if j["delivered"] else ("run" if j["rendered"] else "wait"))
+            if j["job"].get("status") == "hold":
+                tags = tag("暂缓", "risk")
+            elif j["job"].get("status") == "reviewed":
+                tags = tag("待交付", "run")
         a = up.get(j["id"])
         if a:
             tags += tag("已上传", "ok")

@@ -2,7 +2,7 @@
 name: transform-batch
 description: |
   变装视频批量剪辑流水线：把一个「成片」目录里的多个任务一次性扫描、分析、集中确认、批量渲染、
-  串接 palmier-pro 遮挡，并出验收卡。覆盖四类任务：1 生成变装前+原片变装后拼接；2 生成前后两段拼接；
+  按需串接项目内韩文圣光等遮挡，并出验收卡。覆盖四类任务：1 生成变装前+原片变装后拼接；2 生成前后两段拼接；
   3 生成整条底板+原片音轨/贴图还原；4 只取生成素材的一部分再执行 1/2/3（取用区间按原片卡点自动给候选）。
   Load this skill when the user says 批量 / 流水线 / 队列 / 一批视频 / 成片目录 / 提效 / 一次跑完，
   or gives a directory of 变装 jobs to process. Do NOT use for 单个任务的精细剪辑（直接用
@@ -61,20 +61,9 @@ ROOT="/Users/macbook/Desktop/AIGC/1205视频/成片"     # 换成用户的成片
 所有脚本都用 `$VPY` 跑（系统 `python3` 缺 scipy）。状态与产物全部写在 `$ROOT/_batch/`，
 对素材目录的操作仅限授权交付与上传回读后的 `done-` 标记。
 
-## 模型分工（省费率）
+## 执行模型与跨会话规则
 
-判断与执行分开跑，执行交给低费率模型：
-
-| 阶段 | 模型 | 为什么 |
-|---|---|---|
-| plan（看 QA 图、切点、贴图盘点、冲突取舍） | `minimax/MiniMax-M4` | 需要看图 + 多种约束同时成立，判错代价高 |
-| approve（回答问题、批准/驳回） | 人 | — |
-| render / censor（跑 `batch_render.py`、看日志、续跑） | `minimax/MiniMax-M3.1-Flash` | 纯脚本调度 + 日志判读，机械 |
-| review（看验收卡、判定身份泄漏/贴图稳定性） | `minimax/MiniMax-M4` | 质检要看图，误判会放行坏片 |
-
-执行阶段用子代理派发（`task` + `model: "minimax/MiniMax-M3.1-Flash"`），任务说明里写清：
-只跑 `batch_render.py`、不改 job.json、不重命名文件夹、把失败任务的日志原文带回。
-**子代理不得自己改计划或批准**——发现计划有问题就停下报告，由 M4 改计划后重跑。
+开工读 [执行约定和复用提示词](references/execution.md)。用户授权内部调度时，默认全部任务优先交给 gpt-6.1-terra 执行，含复杂剪辑、修复和目视验收。当前模型负责统筹与必要的异常处理。未授权调度或缺少所需能力时由当前会话直接运行。模型不改变用户的批准范围。
 
 ## 七段流程
 
@@ -82,6 +71,7 @@ ROOT="/Users/macbook/Desktop/AIGC/1205视频/成片"     # 换成用户的成片
 
 ```bash
 $VPY $S/batch_scan.py --root "$ROOT"
+$VPY $S/batch_preflight.py --root "$ROOT"
 ```
 
 * 每个子文件夹 → `_batch/<slug>/job.json`；汇总表 `_batch/queue.md` / `queue.json`。
@@ -127,11 +117,11 @@ $VPY $S/batch_analyze.py --root "$ROOT" --force  # 全量重跑
 | `qa/*_dense.jpg` | 全片密集缩略（带帧号） | 盘点烧录层、筛查大头特写；疑似区间回源逐帧确认 |
 | `qa/*_full_f*.png` | 首/中/末原生分辨率帧 | 贴图与文字的 1:1 目视 |
 
-### 3. plan —— agent 出剪辑计划（判断段，M4）
+### 3. plan —— agent 出剪辑计划（实测并看图）
 
 ```bash
 $VPY $S/batch_plan.py --root "$ROOT" --check   # 只校验
-$VPY $S/batch_plan.py --root "$ROOT"           # 校验 + 合并进 job.json + 写 _batch/plan.md
+$VPY $S/batch_plan.py --root "$ROOT" --job "$JOB"  # 校验 + 合并进 job.json + 写 _batch/plan.md
 ```
 
 agent 逐个任务看 `qa/` 图后写 `_batch/plans/<slug>.json`，再跑 `batch_plan.py` 合并。
@@ -165,7 +155,7 @@ plan 文件结构（`batch_plan.py` 会校验，缺字段或自相矛盾直接�
   "open_questions": [{"id": "overlay", "question": "…", "options": ["A", "B"], "default": "A", "why": "…"}],
   "risks": ["…"],
   "steps": [], "censor": [],
-  "authored_by": "minimax/MiniMax-M4"
+  "authored_by": "填写实际执行模型"
 }
 ```
 
@@ -200,10 +190,10 @@ $VPY $S/batch_report.py --root "$ROOT"                      # Markdown 总表 _b
 ```bash
 $VPY $S/batch_render.py --root "$ROOT" --dry-run   # 先看命令
 $VPY $S/batch_render.py --root "$ROOT"             # 执行已批准的
-$VPY $S/batch_render.py --root "$ROOT" --job <slug> --force
+$VPY $S/batch_render.py --root "$ROOT" --job "$JOB"
 ```
 
-每步写 `logs/<step>.log`，`job.steps[]` 记录命令/状态/产物；已完成且产物存在的步骤自动跳过。
+每步写 `logs/<step>.log`，`job.steps[]` 记录命令/状态/产物；只有命令、输入与成品哈希一致才复用。渲染只写候选，不交付。
 
 ### 6. review —— 验收卡及待上传候选
 
@@ -217,7 +207,13 @@ $VPY $S/batch_review.py --root "$ROOT"
 遮盖贴图 ROI 后按帧号核对来源，抽看每个拼接前后和贴图出现、撤除帧，再交付。
 **无大头特写是交付门槛**：复看成片全段，逐帧检查已修补区间和两端接缝，确认原特写及边界漏帧都已去除，
 同时检查服装、动作和贴图衔接。在验收记录中写明「无大头特写」或列出残留帧号，残留则 hold，不交付、不上传。
-验收通过的候选可以上传，收到并核对回执后执行 `batch_mark_done.py`。
+检查 qa/all_*.jpg 全帧图版和接缝。机器通过只标记 reviewed。目视通过且已授权本地交付时执行：
+
+```bash
+$VPY "$S/batch_deliver.py" --root "$ROOT" --job "$JOB" --visual-pass --visual-sha256 "$REVIEW_SHA" --notes "$VISUAL_NOTES"
+```
+
+上传必须单独获授权。按 [AIGC 上架约定](references/shelf.md) 运行 batch_shelf.py，通过回读后执行 batch_mark_done.py --root "$ROOT" --job "$JOB" --apply。
 大头特写、身份泄漏帧数、黑条残余、贴图稳定性**不在本脚本自动判定**，须结合成片目视、验收卡与专项 verify 输出。
 
 ### 7. progress —— 生成执行进度页（可交付的单文件 HTML）
@@ -262,7 +258,8 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
 
 * `recipe: "splice_plain"` —— 无贴图拼接（类型 1/2）。`front` 覆盖输出帧 `0..C-1`，
   `back` 覆盖 `C..N-1`；`start` 是源起始帧（帧号，不是秒）。前段变体 `back` 用原片 `start=C`；
-  后段变体 `front` 用原片 `start=0`、`back` 用生成素材；双生成素材（类型 2）两条都是生成素材。
+  禁止前段使用原片；双生成素材（类型 2）两条都是生成素材。
+* `recipe: "segments"` 按输出顺序多段直解拼接。steps_only 也必须提供 segments 作为核验依据，详见 references/execution.md。
 * `steps` —— 需要人工测量参数的链（贴图链、贴图还原链）写成显式命令：
   ```json
   {"id": "overlay_extract", "cmd": ["$VPY", ".../extract_overlay_layers_v2.py", "<reel>", "<rootdir>", "110", "spec.json"],
@@ -290,13 +287,12 @@ $VPY $S/batch_progress.py --root "$ROOT" --title "批次名"     # 改标题
 ## 输出命名
 
 `_batch/<slug>/out/` 内：`<output_name>`（成片）、`<name>.report.json`（拼接报告）、
-每步遮挡追加 `_<suffix>`。交付到素材文件夹时用「底板原名 + `_with_audio` / `_贴图版`」既有约定，
-不要发明新后缀。
+每步遮挡追加 `_<suffix>`，交付沿用上方剪辑成片命名。
 
 **每个任务固定产出一个对比视频** `<成片名>_对比.mp4`（左 = 原视频，右 = 成片，顶部烧录标签，
 右下角烧录输出帧号），由 `batch_render.py` 在最后自动追加 `batch_compare.py`，不需要写进 plan。
 它按帧序号配对两侧画面（不依赖各自的容器起始偏移），帧数/帧率/音轨都以 base 为准。
-`spec.compare: false` 可关闭。交付到素材文件夹时对比视频一并交付。
+对比视频必需。交付到素材文件夹时对比视频一并交付。
 
 ## 与其他 skill 的分工
 

@@ -517,6 +517,12 @@ def apply_decisions(root: Path, decisions: dict) -> tuple[int, int]:
             spec["approved"] = True
         else:
             spec["approved"] = bool(d.get("approve")) and not missing
+        if d.get("reject") or missing or plan.get("blocked_on"):
+            spec["approved"] = False
+        if job.get("spec") != spec:
+            for key in ("review", "visual", "delivered", "final", "compare"):
+                job.pop(key, None)
+            job["status"] = "planned"
         job["spec"] = spec
         job["plan_approved"] = spec["approved"]
         if d.get("reject"):

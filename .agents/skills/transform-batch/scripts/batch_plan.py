@@ -9,7 +9,7 @@ plan.open_questions（每题 2–3 个具体选项 + 推荐项），然后点「
 plan 里与策略不一致的地方必须写进 plan.deviations，否则校验失败。
 
 用法:
-  $VPY batch_plan.py --root <root>            # 校验 + 合并 + 写 _batch/plan.md
+  写操作必须指定一个 --job
   $VPY batch_plan.py --root <root> --check    # 只校验，不写 job.json
   $VPY batch_plan.py --root <root> --job <slug>
 """
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 import time
 from pathlib import Path
@@ -27,7 +26,9 @@ from om_batch_common import (  # noqa: E402
     batch_dir, is_skipped, iter_all_jobs, probe, save_job, skip_reason,
 )
 
-RECIPES = {"splice_plain", "steps_only"}
+from batch_timeline import timeline
+
+RECIPES = {"splice_plain", "steps_only", "segments"}
 VARIANTS = {"front", "back", "dual", "restore", "full"}
 
 
@@ -77,31 +78,15 @@ def validate(root: Path, job: dict, plan: dict, policy: dict) -> list[str]:
         errs.append("base 缺 frames/fps（先跑 batch_analyze.py）")
         return errs
 
-    C = plan.get("cut_frame")
-    if recipe == "splice_plain":
-        if C is None or not (0 < C < N):
-            errs.append(f"cut_frame={C} 必须在 1..{N - 1} 之间")
-            return errs
-        for side, need_out in (("front", C), ("back", N - C)):
-            seg = plan.get(side)
-            if not isinstance(seg, dict) or "source" not in seg or "start" not in seg:
-                errs.append(f"{side} 必须含 source 与 start（帧号）")
-                continue
-            if seg["source"] not in inputs:
-                errs.append(f"{side}.source 不在该任务素材里: {seg['source']}")
-                continue
-            sv = (inputs[seg["source"]].get("probe") or {}).get("video") or {}
-            sfps, sframes = sv.get("fps") or 0, sv.get("frames") or 0
-            if not sfps or not sframes:
-                errs.append(f"{side}.source 缺 frames/fps")
-                continue
-            used = int(math.ceil(need_out * sfps / base_fps))
-            start = int(seg["start"])
-            if start < 0 or start + used > sframes:
-                errs.append(
-                    f"{side} 素材不足：需源帧 {start}..{start + used - 1}，只有 {sframes} 帧"
-                    f"（缺 {start + used - sframes} 帧，禁止变速/定格/加长）"
-                )
+    if plan.get("audio_reference") and recipe != "steps_only":
+        errs.append("非原声只能在获得授权的 steps_only 计划中指定")
+    if not plan.get("blocked_on"):
+        try:
+            timeline(job, dict(plan, base=base_path))
+        except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as e:
+            errs.append(f"帧映射校验失败: {e}")
+        if plan.get("variant") == "restore" and not plan.get("restore"):
+            errs.append("贴图还原需给出 restore 底板及区域")
 
     # blocked_on：这个计划依赖一个还没完成的试点（例如类型 3 的贴图还原链）。
     # 允许此时 steps 为空，但页面会拒绝批准，直到试点完成、agent 补上 steps。
@@ -156,6 +141,8 @@ def to_spec(plan: dict) -> dict:
     """plan → spec（未批准）。批准的唯一入口是页面的「批准执行」。"""
     spec = {
         "approved": False,
+        **{k: plan[k] for k in ("segments", "exclude_frames", "verified_generated", "review_masks",
+                                "restore", "audio_reference", "inputs") if k in plan},
         "task_type": plan.get("task_type"),
         "variant": plan.get("variant"),
         "recipe": plan.get("recipe"),
@@ -170,7 +157,7 @@ def to_spec(plan: dict) -> dict:
         "steps": plan.get("steps") or [],
         "censor": plan.get("censor") or [],
         # 对比视频按哪一侧的帧数/音轨出：base（默认）或 final（成片更短 / 音轨已重定时）
-        "compare_pair_to": plan.get("compare_pair_to"),
+        "compare_pair_to": "final" if plan.get("audio_reference") else plan.get("compare_pair_to"),
         "deliver_to_source": plan.get("deliver_to_source"),
         "final_output": plan.get("final_output"),
         "notes": plan.get("notes", ""),
@@ -196,6 +183,7 @@ def apply_delivery_defaults(spec: dict, plan: dict, job: dict) -> dict:
 
 def merge(root: Path, job: dict, plan: dict) -> None:
     plan = dict(plan)
+    plan.setdefault("base", next(i["path"] for i in job["inputs"] if i["role"] == "original"))
     plan.setdefault("authored_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
     plan["stale"] = False
     job["plan"] = plan
@@ -203,9 +191,9 @@ def merge(root: Path, job: dict, plan: dict) -> None:
     apply_delivery_defaults(spec, plan, job)
     job["spec"] = spec
     job["plan_approved"] = False
-    # 早前测试残留：status=rendered 但没有任何产物 → 归位
-    if job.get("status") == "rendered" and not job.get("outputs"):
-        job["status"] = "analyzed"
+    for key in ("final", "compare", "review", "visual", "delivered"):
+        job.pop(key, None)
+    job["status"] = "planned"
     save_job(root, job)
 
 
@@ -263,12 +251,16 @@ def main() -> int:
     ap.add_argument("--job", action="append", default=None)
     ap.add_argument("--check", action="store_true", help="只校验，不写 job.json")
     args = ap.parse_args()
+    if not args.check and len(args.job or []) != 1:
+        ap.error("合并必须且只能指定一个 --job；整批只读校验请用 --check")
     root = Path(args.root).expanduser().resolve()
     policy = load_policy(root)
     pdir = plans_dir(root)
 
     jobs = {j["job_id"]: j for j in iter_all_jobs(root)}
     if args.job:
+        if set(args.job) - jobs.keys():
+            ap.error("指定的任务不存在")
         jobs = {k: v for k, v in jobs.items() if k in args.job}
 
     ok = bad = 0
@@ -278,6 +270,7 @@ def main() -> int:
             continue
         pf = pdir / f"{jid}.json"
         if not pf.exists():
+            bad += 1
             print(f"-- {jid}: 无计划文件")
             continue
         try:
