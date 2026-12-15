@@ -16,25 +16,24 @@ def probe(ffprobe, path):
     return json.loads(r.stdout)
 
 
-def frames(ffmpeg, path, w, h, limit=None):
-    # `-fps_mode passthrough` 是必须的：视频流 start_time 非 0（多数原片是 0.1s）时，
-    # rawvideo 默认按 CFR 会在片头补重复帧，解码帧号 = 容器帧号 + 3，
-    # 「撤除后第一帧」「贴图窗口」这些按帧号卡的检查就全错位了。
-    # 行高必须按实际高度传：以前这里写死 1920，非 1920 高的成片（1008×1792、720×1280）
-    # 会按错的高度 reshape，整帧被剪切，PSNR 与撤除帧检查全是假值。
-    cmd = [ffmpeg, "-v", "error", "-i", path, "-fps_mode", "passthrough",
+def stream_frames(ffmpeg, path, w, h, limit):
+    cmd = [ffmpeg, "-v", "error", "-xerror", "-i", path, "-map", "0:v:0",
+           "-fps_mode", "passthrough", "-frames:v", str(limit),
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    if limit:
-        cmd = [ffmpeg, "-v", "error", "-i", path, "-fps_mode", "passthrough",
-               "-frames:v", str(limit),
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    raw = run(cmd).stdout
-    k = len(raw) // (w * h * 3)
-    return np.frombuffer(raw, np.uint8)[:k * w * h * 3].reshape(k, h, w, 3)
-
-
-def db(v):
-    return 20 * np.log10(np.abs(v) + 1e-12)
+    size = w * h * 3
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        try:
+            for i in range(limit):
+                raw = proc.stdout.read(size)
+                if len(raw) != size:
+                    raise ValueError(f"{path} 第 {i} 帧不完整")
+                yield np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+            if proc.wait():
+                raise ValueError(f"{path} 解码失败")
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
 
 
 def main():
@@ -42,14 +41,15 @@ def main():
     p.add_argument("--base", required=True, help="底板视频（贴图前的画面来源）")
     p.add_argument("--final", required=True, help="最终成片")
     p.add_argument("--region", required=True, help="贴图区 X,Y,W,H（成片坐标系）")
+    p.add_argument("--overlay-first-frame", type=int, default=0)
     p.add_argument("--overlay-last-frame", type=int, required=True, help="最后一张带贴图的帧号")
     p.add_argument("--expect-frames", type=int, default=0)
     p.add_argument("--tail-start", type=float, default=0.0, help="尾段起点（秒），检查是否有静音")
     p.add_argument("--ref", default="", help="参照原片（音画时长基准）：成片的音画末端关系应与原片一致，"
                                              "即不引入新的偏差；不给则用绝对阈值 0.05s 判")
     p.add_argument("--max-decode-frames", type=int, default=240,
-                   help="解码帧数上限（内存保护）。贴图窗口超过它时撤除帧检查会被跳过并给 WARN，"
-                        "需要覆盖更靠后的撤除帧就调大（每帧约占 w*h*3 字节，成片与底板各一份）")
+                   help="解码帧数上限。贴图窗口超过它时撤除帧检查会被跳过并给 WARN，"
+                        "需要覆盖更靠后的撤除帧就调大")
     p.add_argument("--ffmpeg", default="ffmpeg")
     p.add_argument("--ffprobe", default="ffprobe")
     a = p.parse_args()
@@ -116,58 +116,51 @@ def main():
     base = probe(a.ffprobe, a.base)
     bvs = next(s for s in base["streams"] if s["codec_type"] == "video")
     bw, bh = int(bvs["width"]), int(bvs["height"])
-    need = a.overlay_last_frame + 2        # 多解一帧，才能验到「撤除后第一帧」
+    w, h = int(v["width"]), int(v["height"])
+    first, last = a.overlay_first_frame, a.overlay_last_frame
+    total = nb or a.expect_frames
+    if not (0 <= first <= last and (not total or last < total)):
+        p.error("贴图起止帧越界")
+    if bw < w or bh < h or rx < 0 or ry < 0 or min(rw, rh) <= 0 or rx+rw > w or ry+rh > h or rw*rh >= w*h:
+        p.error("底板或贴图区域不合法")
+    through_end = bool(total and last == total-1)
+    need = last + (1 if through_end else 2)
     n = min(need, a.max_decode_frames)
     if n < need:
-        warns.append(f"解码上限 {a.max_decode_frames} 帧 < 需要的 {need} 帧，撤除帧检查会被跳过"
-                     f"（用 --max-decode-frames 调大）")
-    def decode(path, w, h_, limit):
-        # 兼容两种签名：有的验收包装器会把 frames 换成自己按真实高度解帧的复刻，
-        # 复刻仍是旧签名 (ffmpeg, path, w, limit)，多传一个高度会 TypeError。
-        try:
-            return frames(a.ffmpeg, path, w, h_, limit)
-        except TypeError:
-            return frames(a.ffmpeg, path, w, limit)
-
-    fa = decode(a.final, int(v["width"]), int(v["height"]), n)
-    fb = decode(a.base, bw, bh, n)
-    if fb.shape[1] != fa.shape[1]:
-        fb = fb[:, :, :fa.shape[1]]      # 底板更宽时裁到成片宽度
-    h = min(fa.shape[1], fb.shape[1])
-    fa, fb = fa[:, :h], fb[:, :h]
-    mse = ((fa.astype(np.float32) - fb.astype(np.float32)) ** 2).mean(axis=3)
-    outside = np.ones((h, fa.shape[2]), bool)
-    outside[ry:ry + rh, rx:rx + rw] = False
-    m = np.repeat(outside[None], fa.shape[0], 0)
-    psnr = 10 * np.log10(255.0 ** 2 / max(mse[m].mean(), 1e-9))
-    print(f"[保真] 贴图区外 PSNR(成片 vs 底板) = {psnr:.2f} dB  "
-          f"（重编码下限，低于 42 dB 视为画质损失过大）")
+        warns.append(f"解码上限 {n} 帧 < 需要的 {need} 帧，请调大 --max-decode-frames")
+    if n <= first:
+        p.error("未解码到贴图首帧")
+    area = np.s_[ry:ry+rh, rx:rx+rw]
+    outside_sum = inside_count = 0
+    # 每次仅保留一对帧。使用 zip_longest 避免任一解码器提前结束造成漏检。
+    from itertools import zip_longest
+    pairs = zip_longest(stream_frames(a.ffmpeg, a.final, w, h, n),
+                        stream_frames(a.ffmpeg, a.base, bw, bh, n))
+    for k, (fa, fb) in enumerate(pairs):
+        if fa is None or fb is None:
+            raise ValueError("底板与成片解码帧数不一致")
+        delta = np.abs(np.subtract(fa, fb[:h, :w], dtype=np.int16))
+        squared = np.square(delta, dtype=np.int32).sum(axis=2)
+        outside_sum += int(squared.sum() - squared[area].sum())
+        inside_count += int((squared[area] > 90).sum())
+        if k in (first-1, last+1):
+            out_pct = float((delta > 60).mean()) * 100
+            print(f"[时间窗] 第 {k} 帧与底板 diff 均值 {delta.mean():.3f}，>60 占比 {out_pct:.4f}%")
+            if delta.mean() > 2.0 or out_pct > 0.05:
+                fails.append(f"贴图窗口外第 {k} 帧与底板差异过大")
+        if k == first or (through_end and k == last):
+            count = int((delta[area].max(axis=2) > 30).sum())
+            print(f"[时间窗] 第 {k} 帧贴图区差异像素(>30) {count}")
+            if count < 1000:
+                fails.append(f"第 {k} 帧贴图区几乎没有差异，贴图可能没贴上")
+    if through_end:
+        print("[时间窗] 贴图持续至成片末帧，无撤除后帧")
+    mse = outside_sum / (n * (w*h - rw*rh) * 3)
+    psnr = 10 * np.log10(255.0 ** 2 / max(mse, 1e-9))
+    print(f"[保真] 贴图区外 PSNR(成片 vs 底板) = {psnr:.2f} dB")
     if psnr < 42:
         fails.append(f"贴图区外 PSNR {psnr:.2f} dB 过低")
-    inside = mse[~m]
-    print(f"[保真] 贴图区内差异像素占比 {float((inside>30).mean()):.3f}")
-
-    # 4) 贴图撤除后的帧应与底板一致（只允许编码噪声）
-    if a.overlay_last_frame + 1 < fa.shape[0]:
-        k = a.overlay_last_frame + 1
-        d2 = np.abs(fa[k].astype(np.int32) - fb[k].astype(np.int32))
-        out_pct = float((d2 > 60).mean()) * 100
-        print(f"[时间窗] 第 {k} 帧（撤除后）与底板 diff：均值 {d2.mean():.3f}  "
-              f"最大 {int(d2.max())}  >60 的像素占比 {out_pct:.4f}%")
-        # 撤除帧必须只剩编码噪声：看均值与离群点比例，不要用单像素 max 卡
-        # （H.264 在发丝等高对比边缘的量化噪声就能把 max 顶到 25–30）
-        if d2.mean() > 2.0 or out_pct > 0.05:
-            fails.append(f"撤除后第 {k} 帧与底板差异过大（均值 {d2.mean():.2f}, >60 占比 {out_pct:.4f}%）")
-    else:
-        warns.append(f"只解到 {fa.shape[0]} 帧，未覆盖撤除帧 {a.overlay_last_frame+1}")
-
-    # 5) 贴图在场帧的差异应显著（证明贴图真的贴上了）
-    if fa.shape[0] > 0:
-        d3 = np.abs(fa[0].astype(np.int32) - fb[0].astype(np.int32)).max(axis=2)
-        inside0 = d3[ry:ry + rh, rx:rx + rw]
-        print(f"[时间窗] 第 0 帧贴图区差异像素(>30) {int((inside0>30).sum())}")
-        if (inside0 > 30).sum() < 1000:
-            fails.append("第 0 帧贴图区几乎没有差异，贴图可能没贴上")
+    print(f"[保真] 贴图区内差异像素占比 {inside_count / (rw * rh * n):.3f}")
 
     # 6) 尾段音频
     if a.tail_start > 0:

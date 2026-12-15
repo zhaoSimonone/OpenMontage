@@ -76,6 +76,7 @@ def verify_sticker(item, spec, job, jdir, frames):
     verify = Path(__file__).resolve().parents[2] / "video-sticker-restore/scripts/verify_restore.py"
     cmd = [sys.executable, str(verify), "--base", str(jdir / item["base"]),
            "--final", job["final"], "--ref", spec["base"], "--expect-frames", str(frames),
+           "--overlay-first-frame", str(item.get("first", 0)), "--max-decode-frames", str(frames),
            "--region", ",".join(map(str, item["region"])), "--overlay-last-frame", str(item["last"]),
            "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE]
     result = subprocess.run(cmd, cwd=jdir, capture_output=True, text=True, env=env_with_ffmpeg())
