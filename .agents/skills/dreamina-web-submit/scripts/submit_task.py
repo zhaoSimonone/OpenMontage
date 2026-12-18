@@ -323,14 +323,14 @@ def open_compose_at(pos, nid):
 
 
 def create_node():
+    # 注意：全新画布 nodes 为空是正常状态（items=[]），不能因 base 为空就报错；
+    # 若 CLI 暂未返回数据（None）才重试几次，空列表直接用空集作为 before。
     base = node_ls()
     for _ in range(3):
         if base:
             break
         time.sleep(1.0)
         base = node_ls()
-    if not base:
-        raise Fail("新建节点失败：CLI 读取节点列表为空")
     before = {i["nodeId"] for i in base}
     close_compose()
     icon = G.find_toolbar_video_icon(G.screenshot()) or TASKBAR_VIDEO_ICON

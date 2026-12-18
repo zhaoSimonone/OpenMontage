@@ -48,6 +48,10 @@ def scan_task(tp, rel):
     prompt = open(prompt_path, encoding="utf-8").read() if prompt_path else ""
     m = re.match(r"video-([0-9A-Za-z]+)-", txts[0]) if txts else None
     tid = m.group(1) if m else os.path.basename(tp)
+    # A/B 子任务：若在 <NN-名称>/A 或 /B 下而提示词文件名仍为 video-NN-...，补上子目录后缀（如 05A/05B）
+    parts = [x for x in rel.replace("\\", "/").split("/") if x]
+    if len(parts) > 1 and parts[-1] in ("A", "B") and not tid.endswith(parts[-1]):
+        tid += parts[-1]
     gen = re.findall(r"生成(\d+(?:\.\d+)?)秒", prompt)
     task = {
         "id": tid,
