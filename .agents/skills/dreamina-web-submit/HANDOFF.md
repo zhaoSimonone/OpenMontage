@@ -1,0 +1,96 @@
+# dreamina-web-submit 交接说明（供 Review）
+
+> 日期：2026-12-18
+> 位置：`.agents/skills/dreamina-web-submit/`（git 中为未跟踪新增目录）
+
+## 1. 需求背景
+
+用户在本地 Mac 的 Chrome 里已登录即梦（Dreamina）画布网页，需要通过 **网页 GUI 操作** 批量完成一批「蓝发变装」视频生成，并把重复踩坑固化成可复用工作流。
+
+硬性约束（来自用户原话，不可违背）：
+
+1. **必须走网页提交**：CLI `/Users/macbook/.local/bin/dreamina-canvas` 只用于只读查询/下载，**绝不能用 CLI 提交生成**（CLI 提交没有 0 积分畅用）。
+2. **0 积分畅用**：提交前必须确认画布底栏「0 积分畅用」开关为开启状态，成片记录 `creditsAmount == 0`。并发满时页面会出现「消耗108积分生成」按钮，**绝不能点**。
+3. **@ 引用必须转成网页芯片**：提示词文本里的 `@视频1` / `@图片1` 在网页编辑器中必须通过 `@` 下拉菜单插入，CLI 中表现为 `{{vid:<id>}}` / `{{uri:<id>}}` 芯片，且最终 prompt 文本需与预期逐字符一致。
+4. **时长统一整数秒**：向上取整（如 7.1s → 8s），不能用小数。
+5. **并发上限 = 1**：同时只能有 1 个生成任务，提交要等画布空闲；否则 toast「无限生成最多同时支持1个任务，请稍后再试」。
+6. 成片命名 `video-<ID>-output.mp4` 放入各任务文件夹；质检忽略音频（只看画面/动作/一致性）；不处理「AI生成」水印。
+
+### 批量任务需求
+
+任务根目录：`/Users/macbook/Desktop/AIGC/1217视频/素材/第一批/jimeng-bluehair-1217-standard`
+共 14 个任务（含 02A/02B、07A/07B 子任务）：
+
+1. 逐个检查子文件夹；已有 `video-NN-output.mp4` 的跳过生成，但**仍要**评分和质检。
+2. 未完成的任务按工作流走网页提交生成。
+3. 每个视频完成后立即质检 + 评分，输出：综合评分、简要质检结论、主要问题、是否建议通过/返工/重新生成。
+4. 评分标准要统一（建立可复用 rubric）。
+5. 全部完成后在任务根目录生成汇总 `qc-report.html`，含：任务文件夹名、视频文件名、视频状态（已存在/已生成/生成失败/待处理）、综合评分、画面质量评价、动作与一致性评价、提示词执行情况、瑕疵或异常说明、最终质检结论、是否建议通过。
+
+## 2. 已完成内容
+
+### 2.1 技能包 `.agents/skills/dreamina-web-submit/`（git 未跟踪）
+
+| 文件 | 行数 | 作用 |
+|---|---|---|
+| `SKILL.md` | 105 | 技能入口：3 条硬性规则、任务目录约定、标准流程命令、常见问题速查表（已补 12 条踩坑） |
+| `references/gui-playbook.md` | 85 | GUI 自动化手册：坐标换算（截图 px = pt×2）、定位器、@ 芯片插入、上传、改名/提交、17 条踩坑记录 |
+| `references/qc-rubric.md` | 74 | 100 分制评分标准：A 身份/发型妆造 25、B 服装/身体/动作/场景 25、C 时序与时长 20、D 提示词执行 20、E 画质与稳定性 10；区间 ≥85 通过 / 75–84 有条件通过 / 60–74 返工 / <60 或致命项重新生成 |
+| `scripts/scan_tasks.py` | 111 | 扫描任务根目录，输出 `/tmp/tasks.json`（id、rel_dir、prompt、refs、目标时长=提示词「生成N秒」或 ceil(源时长)、源/成片 probe）；跳过 `qc-artifacts`/`outputs`/隐藏目录及非任务分组目录 |
+| `scripts/run_batch.py` | 66 | 批量顺序驱动：读 tasks.json，跳过已提交/已有成片任务，逐个调用 `submit_task.py`，写 `<results-dir>/<id>.json`；支持 `--resume-file {id: nodeId}` 续跑空草稿节点 |
+| `scripts/collect_outputs.py` | 82 | 轮询结果 JSON 对应节点，success 则 `resource download` 到任务目录 `video-<ID>-output.mp4`，回写 sha256/size |
+| `scripts/run_qc.py` | 48 | 对已有成片任务批量调用 `qc_video.py`（支持 `--only` / `--skip-existing`） |
+| `scripts/watchdog.py` | 100 | 一体化看门狗（自 `/tmp/watchdog.py` 固化）：每轮下载 success 成片 → 新成片跑 QC → 评分 JSON 变化时校验并刷新 HTML；支持 `--once` 自检；failed 节点只提示一次「不自动重试」 |
+| `scripts/validate_results.py` | 150 | 校验 `/tmp/qc_results/*.json`：必填字段、子项上限、维度分=子项和、总分=维度和、分数档位与 recommendation 一致性；`make_report.py` 出报告前也会调用（只告警不阻断） |
+| `scripts/submit_task.py` | 572 | 核心提交脚本：resume 已有空节点（`--node-id`）或新建节点 → 上传参考 → 设置时长 → 改名 `视频NN` → 填提示词（@ 芯片）→ 校验 0 积分开关 → 提交；含并发等待、toast 检测、参数 pre-submit 校验 |
+| `scripts/gui/drive.py` | 273 | GUI 驱动：screencapture 截图、OCR（Vision）、点击/按键/剪贴板、坐标换算、锚点定位 |
+| `scripts/gui/*.swift`, `build.sh` | 112 | 编译到 `/tmp/dreamina-gui/` 的 click/dclick/rclick/key2/scroll/setclip/ocr 辅助程序 |
+| `scripts/plan_prompt.py` | 42 | 解析提示词文件为 text/ref 分段，供 `fill_prompt` 使用 |
+| `scripts/qc_video.py` | 329 | 成片质检指标：ffprobe、2fps 灰度归一化相关时间轴映射（mean_corr/good_frac/median_lag/jumps/covered_frac/tail_beyond_src）、30fps 切帧/冻结检测、90×160 蓝色头发占比、清晰度 Laplacian；输出 `metrics.json` + `sheet_out.jpg` / `sheet_cmp.jpg` / `heads.jpg` / `corners.jpg` |
+| `scripts/make_report.py` | 205 | 汇总 `/tmp/qc_results/*.json` + `/tmp/qc/` artifacts → 复制到 `<root>/qc-artifacts/<id>/` 并生成 `<root>/qc-report.html`（概览表 + 每任务明细 + rubric 表 + 对比图） |
+
+### 2.2 关键实现点
+
+- **定位抗漂移**：画布缩放会变化（出现过 25% 缩放），不能用固定坐标。`bar_ocr` 先全屏 OCR 找「积分畅用」的 `cy`，再裁 `cy±26` 条带放大 3× 识别底栏；`find_submit(path, cy_range)` 在锚点 `cy±30` 条带内找白色圆形按钮质心；「+」用连通域 `find_plus`；节点标题用网格裁剪 OCR `find_title_ocr`。
+- **提交防误扣**：`submit()` 先 `wait_canvas_idle`（轮询 `node ls` 的 running/queued/pending/processing/generating，每 5s，超时 2700s）→ 截图校验 0 积分开关（`toggle_on` 采样蓝色像素）→ 点提交 → 20s 内轮询节点状态变为非 empty → 若未变则 `read_toast` 读顶部区域 OCR：含「最多同时/稍后」等待重试（≤3 次），其他提示直接失败退出。提交后校验 `durationSeconds/model/ratio/resolution/outputCount` 与 `creditsAmount==0`。
+- **提示词芯片**：`fill_prompt` 用 `@` 下拉菜单选择素材插入芯片，随后通过 CLI `node show` 取回实际 `prompt` 与期望拼接文本比对；若不一致（如 `Shift+@` 残留字面量 `@`、多 1 字符）清空重填，最多 3 次。
+- **上传参考**：原生文件对话框走 Cmd+Shift+G + 粘贴完整路径；视频参考若高 > 2160（网页 toast「视频高度不能超过 2160 像素」）自动 ffmpeg `scale=-2:'min(2160,ih)'` 缩小到 `/tmp/dg_upload/<slug>/视频1.mp4` 再上传；轮询 CLI references 确认 `图片1`+`视频1` 齐备。
+- **时长设置**：折叠态底栏先点「全能」项右缘展开，再 OCR 找 `\d+s` 选项点击（OCR 会粘连时裁剪该项上采样拆出）；弹窗数值框偏移 `(+248, +34)`；失败 Esc + backspace 清理。
+- **改名**：收起 compose → OCR 定位自动标题 → 双击 → `Cmd+C` 剪贴板比对 → 粘贴新标题 → CLI 复核仅目标节点变化。
+
+### 2.3 运行中/已完成的批次
+
+- 已提交成功：02A（node_191rj1fb00，credits 0，已下载并质检 97 分 通过）、02B（node_43mxfcq48j，运行中）、10/12/14 为已有成片直接质检（84/96/84）。
+- 当前后台 `nohup python3 /tmp/batch_submit.py` 正在顺序处理：06（resume node_n27z7a6fxx，10s，正在重填提示词）→ 05（node_e059axegky，已自动缩放到 1216×2160）→ 03（node_zcx5x59s1r）→ 07A（node_qj08hfhc6x）→ 07B/08/09/11/13 新建。
+- 临时胶水脚本在 `/tmp`（**未固化进 skill**）：`/tmp/batch_submit.py`（顺序驱动 + 读写 `/tmp/submit_results/<id>.json`）、`/tmp/collect.py`（轮询 success → `resource download` 到任务目录并记 sha256）、`/tmp/qc_results/*.json`（评分结论）。
+  - 注：`run_batch.py` / `collect_outputs.py` / `run_qc.py` 已固化进本 skill（S 节），当前在跑的这一轮仍用 /tmp 驱动，后续批次可直接用 skill 内脚本。
+
+## 3. 已知缺口 / 待 Review 关注点
+
+1. **批次未跑完**：14 条中仅 4 条完成质检；`qc-report.html` 目前只含 10/12/14 三条，02A/02B 等全部完成后需重跑 `make_report.py`。
+2. **`/tmp` 胶水已部分固化**：`run_batch.py` / `collect_outputs.py` / `run_qc.py` 已加入 skill scripts；`/tmp/qc_results/<id>.json` 的字段约定仍靠人工/模型写入，`make_report.py` 依赖 `id/folder/video_file/status/scores/visual_quality/motion_consistency/prompt_execution/issues/conclusion/recommendation/sha256` 等字段（可选补一个校验脚本）。
+3. **OCR 启发式脆弱**：依赖中文 OCR（Vision）+ 固定阈值（白色 >195、蓝色像素），缩放/主题变化时可能失效；`find_submit` 在空提示词面板返回 None 是已知正常现象（禁用态灰色圆圈）。
+4. **`make_report.py` 图片路径**：依赖 `/tmp/qc/<id>/` 存在 `sheet_cmp.jpg` 等，缺失时如何处理需 review。
+5. **评分主观项**：`qc_video.py` 只产出可量化指标（时间轴映射、切点、蓝发占比、清晰度），A/B/D 等主观分由人工/模型看 contact sheet 打分写入 JSON，非自动打分。
+6. **文档补充**：`SKILL.md` 表格与 `gui-playbook.md` 17 条踩坑已更新至最新（含 2106 像素限制、并发 toast、全能參繁体、时长 OCR 粘连等）。
+7. **未做单测**：脚本为面向 GUI 的操作型代码，无自动化测试；验证靠 02A 端到端跑通 + 当前批次续跑。
+
+## 4. 建议 Review 顺序
+
+1. `SKILL.md`（看规则与流程是否正确表达需求）
+2. `scripts/submit_task.py`（核心逻辑：submit/fill_prompt/set_duration/upload_refs/rename_node）
+3. `scripts/gui/drive.py`（定位与 OCR 锚点）
+4. `scripts/qc_video.py` + `references/qc-rubric.md`（指标与评分口径）
+5. `scripts/make_report.py` + `scripts/scan_tasks.py`（报告字段与目录过滤）
+6. `scripts/watchdog.py` + `scripts/validate_results.py`（看门狗与结果校验）
+
+## 5. 接续改进（2026-12-18 下午，Qoder 会话中止后接手）
+
+本轮在 Qoder 会话额度截断后接手：读完 Qoder 会话与 `qc-report.html` 现场，继续跑完 07A / 13 / 06，同时修掉当天暴露的问题：
+
+1. **`submit_task.py::upload_refs` 确认窗口 60s → 150s**（常量 `REF_CONFIRM_TIMEOUT`），每 15s 打进度日志，超时报错附带当前 refs 与 `--node-id` 续跑提示。原因：06 首次提交时报「参考 视频1 上传未在草稿中确认」，但稍后 `node show` 显示两个参考其实已在草稿里，属于 CLI 注册延迟导致的误报超时；用 `--node-id` 续跑同一节点即可成功提交（`creditsAmount=0`）。
+2. **`/tmp/watchdog.py` 固化进 skill**：`scripts/watchdog.py`（参数化 tasks / submit-results-dir / qc-dir / qc-results-dir / interval，`--once` 自检）；新增 failed 节点一次性提醒（不自动重试）；每轮刷新报告前先跑校验。
+3. **新增 `scripts/validate_results.py`**：校验评分 JSON 字段、子项上限、维度分/总分加总与「总分档位 ↔ recommendation」一致性；`make_report.py` 出报告前也会调用（仅告警不阻断）。顺手修正历史数据两处笔误：08 `total` 95→96（=维度之和）；09 `A2` 9→8（超 8 分上限，多出 1 分归入 A1，A=24 / total=97 不变）。
+4. **`make_report.py` 健壮性**：`recommendation` 允许带备注（如 02B「通过（建议备注：…）」），徽章与「建议通过」计数按前缀归一；详情页分数徽章按档位着色，无评分（生成失败）显示「无评分」。
+5. **SKILL.md**：3.3 增补 watchdog 用法、3.4 增补 validate_results、速查表更新上传确认超时与 `--node-id` 续跑处理。
+6. **仍未固化**：`/tmp/batch_submit.py` 的顺序驱动+resume 映射已由 `run_batch.py --resume-file` 覆盖；评分（A/B/D 主观项）仍由模型看拼图打分后手写 JSON，没有自动评分。
