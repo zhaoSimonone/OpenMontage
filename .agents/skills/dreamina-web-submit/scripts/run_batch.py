@@ -27,6 +27,8 @@ def main():
     ap.add_argument("--log-dir", default="/tmp")
     ap.add_argument("--resume-file", default=None)
     ap.add_argument("--only", nargs="*", default=None)
+    ap.add_argument("--resume-loose", action="store_true",
+                    help="续跑半成品草稿时跳过 compose 提示词归属校验（原样透传给 submit_task.py）")
     a = ap.parse_args()
 
     os.makedirs(a.results_dir, exist_ok=True)
@@ -56,6 +58,8 @@ def main():
                "--title", "视频" + tid, "--duration", str(t["duration"]), "--slug", tid]
         if nid:
             cmd += ["--node-id", nid]
+            if a.resume_loose:
+                cmd += ["--resume-loose"]
         print(f"=== {time.strftime('%H:%M:%S')} submit {tid} node={nid} dur={t['duration']}", flush=True)
         with open(logp, "w") as lf:
             r = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, text=True)

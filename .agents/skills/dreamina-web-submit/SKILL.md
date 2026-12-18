@@ -137,5 +137,19 @@ python3 scripts/make_report.py --results-dir /tmp/qc_results --qc-dir /tmp/qc --
 | 改名「视频NN」后填提示词报「打开的不是目标节点」 | 画布上有重名旧草稿（旧失败节点也叫 视频NN），按标题 OCR 点到旧节点 | 流程已改为先趁 compose 开着填提示词并校验，再改名并用已知位置重开 compose（`open_compose_at`）；旧同名节点留作垃圾不处理 |
 | 上传参考报「参考 X 上传未在草稿中确认」，或连续多个任务上传都失败 | 原生文件对话框响应慢/焦点丢失，Return 没生效导致对话框残留，或路径没粘进「前往」浮层；也可能只是视频参考在 CLI 中注册慢（实测偶发 >60s，06 首次提交即因此误报） | `_open_dialog_for` 已改为逐状态 OCR 确认：对话框出现→前往浮层→路径确认→对话框关闭，任一步失败重试/点「打开」；`upload_refs` 的确认窗口已放宽到 `REF_CONFIRM_TIMEOUT=150s` 并每 15s 打进度、超时报错附带当前 refs 和 `--node-id` 续跑提示。**报错后先用 `node show` 看草稿 references 是否其实已有两个参考**——若已齐备，直接 `--node-id <nodeId>` 续跑（已上传参考不重传） |
 
+| 引用候选「视频1」被 OCR 读成「，视频1」等带首尾标点的文本，导致芯片插不上/残留字面 `@` | OCR 把候选名前后的分隔符一起识别出来，等值匹配失败 | `insert_mention` 已用 `_clean_ref_ocr` 去掉候选首尾非文字字符后再匹配；弹层未出现或找不到候选时按 `backspace` 删除刚输入的孤立 `@` 再重试（每次重试都清一次） |
+| 点「+」后没弹出上传菜单，或弹层 OCR 区没覆盖到 | 焦点/时机问题；面板高度漂移 | `_open_dialog_for` 每次重试都重新截图并重找 `find_plus`，OCR 区扩大为 `(px±260, py-360 ~ py+30)`，最多 3 次，每次失败先 Esc 清理 |
+| 半成品草稿续跑卡在「打开的不是目标节点」/提示词校验 | 草稿已有参考或部分提示词，`_compose_matches` 严格比对归属/内容 | 优先**新建节点**重跑（最稳，旧草稿改名为 `草稿XX-废弃`）；仅在确认 compose 就是目标节点时，用 `submit_task.py --node-id <nid> --resume-loose` 跳过归属校验，脚本仍会重填并逐字符校验提示词 |
+| 废弃草稿与成片节点标题混乱（视频 1/视频 4/视频 5 之类） | 新建节点初始标题不可控、OCR 改名偶发失败 | `dreamina-canvas node edit video --node-id <nid> --project-id $PID --title "视频NN" --format json` 只改标题不触发生成；废弃草稿统一 `草稿XX-废弃`，成片节点统一 `视频NN`，改完 `node ls` 复核 |
+| 换装/分阶段任务缺阶段细节（如 07 女仆头饰在原片 5.4s 出现、成片到 7.34s 才出现） | 2fps 抽样与接触表只覆盖整秒附近，5.4s 这种阶段起点容易漏看 | 质检时对阶段边界（如 5.4s / 7.367s）额外抽 ±0.3s 逐帧对比原片与成片；蓝发占比后段明显下降时核查是否换装后发长/发量变化 |
+
 更多 GUI 细节（OCR 裁剪放大、坐标换算、按键码、弹窗偏移等）见 `references/gui-playbook.md`；评分标准见 `references/qc-rubric.md`。
 持续维护：遇到新卡点先解决，再把「现象/原因/解决」补进上表与 gui-playbook。
+
+## 5. 批次收尾检查清单
+
+1. `validate_results.py --results-dir <qc_results_dir>` 输出 `N tasks, 0 errors, 0 warnings`（N = 任务总数）。
+2. `qc-report.html` 已刷新且行数 = 任务总数，逐条核对评分/结论档位。
+3. 每个任务目录的 `video-<ID>-output.mp4` 均存在，sha256 与 `qc_results` 记录一致。
+4. 无残留后台进程：`ps aux | grep -E "watchdog.py|submit_task.py|run_batch.py"` 结果为空；确认报告已刷新后停掉 watchdog。
+5. 画布统一命名：成片节点 `视频NN`、失败/废弃节点 `草稿XX-废弃` 或保留失败节点作历史；`node ls` 复核。

@@ -387,18 +387,24 @@ def _open_dialog_for(path):
     原生对话框出现慢、焦点易丢：逐步 OCR 确认对话框已出现 → 前往浮层已出现 → 文件已选中 →
     对话框已关闭；任一步失败都给足等待/重试，确认关闭后才返回。
     """
-    sh = G.screenshot()
-    pt = G.find_plus(sh)
-    if not pt:
-        log("find_plus 未定位到 + 按钮，使用兜底坐标")
-        pt = PLUS_BUTTON_EMPTY
-    log(f"click + at ({pt[0]:.0f},{pt[1]:.0f})")
-    G.click(*pt)
-    time.sleep(1.3)
-    sh = G.screenshot()
-    px, py = pt
-    items = G.ocr_region(sh, px - 200, py - 300, px + 200, py - 10, upscale=2)
-    cands = [i for i in items if "上传参考" in i["text"] or "上传本地" in i["text"]]
+    cands, items = [], []
+    for attempt in range(3):
+        sh = G.screenshot()
+        pt = G.find_plus(sh)
+        if not pt:
+            log("find_plus 未定位到 + 按钮，使用兜底坐标")
+            pt = PLUS_BUTTON_EMPTY
+        log(f"click + at ({pt[0]:.0f},{pt[1]:.0f})" + (f" (retry {attempt + 1})" if attempt else ""))
+        G.click(*pt)
+        time.sleep(1.6)
+        sh = G.screenshot()
+        px, py = pt
+        items = G.ocr_region(sh, px - 260, py - 360, px + 260, py + 30, upscale=2)
+        cands = [i for i in items if "上传参考" in i["text"] or "上传本地" in i["text"]]
+        if cands:
+            break
+        G.key("escape")
+        time.sleep(0.5)
     if not cands:
         raise Fail(f"未找到「上传参考内容」菜单。区域OCR: {[(round(i['cx']), round(i['cy']), i['text']) for i in items]}")
     G.click(cands[0]["cx"], cands[0]["cy"])
@@ -633,6 +639,11 @@ def click_editor_placeholder():
     time.sleep(0.4)
 
 
+def _clean_ref_ocr(text):
+    """去掉 OCR 误读出的首尾标点（如 '，视频1'/'视频1.'），用于引用候选名匹配。"""
+    return re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", str(text or "").strip())
+
+
 def insert_mention(name, tries=3):
     for _ in range(tries):
         G.key(19, "shift")  # '@'
@@ -641,13 +652,17 @@ def insert_mention(name, tries=3):
         items = G.ocr(sh)
         header = next((i for i in items if "引用素材" in i["text"]), None)
         if not header:
-            time.sleep(0.6)
+            # 弹层未出现时删掉刚输入的孤立 '@'，否则下次重试会叠加成字面 '@{{...}}' 导致校验失败
+            G.key("backspace")
+            time.sleep(0.35)
             continue
-        cands = [i for i in items if i["text"].strip() == name and header["cy"] < i["cy"] < header["cy"] + 150
+        cands = [i for i in items if _clean_ref_ocr(i["text"]) == name and header["cy"] < i["cy"] < header["cy"] + 150
                  and abs(i["cx"] - header["cx"]) < 260 and i["conf"] >= 0.5]
         if not cands:
             G.key("escape")
             time.sleep(0.4)
+            G.key("backspace")
+            time.sleep(0.25)
             continue
         cands.sort(key=lambda i: i["cy"])
         G.click(cands[0]["cx"], cands[0]["cy"])
@@ -801,6 +816,8 @@ def main():
     ap.add_argument("--duration", type=int, required=True)
     ap.add_argument("--slug", default=None)
     ap.add_argument("--node-id", default=None, help="复用已存在的空草稿节点")
+    ap.add_argument("--resume-loose", action="store_true",
+                    help="续跑半成品草稿时不要用提示词内容校验 compose 归属（适合已填参考/时长但提示词未完成或需重填的节点）")
     a = ap.parse_args()
     prompt_text = open(a.prompt, encoding="utf-8").read().strip()
     parts = plan(prompt_text)
@@ -814,7 +831,7 @@ def main():
             raise Fail(f"节点状态为 {n.get('status')}，不是草稿(empty)")
         log(f"resume node {nid} title={n.get('title')!r}")
         close_compose()
-        ensure_compose_open(nid, n.get("title"))
+        ensure_compose_open(nid, n.get("title"), verify=not a.resume_loose)
         existing = sorted(r.get("title", "") for r in n.get("generation", {}).get("references", []))
         if set(existing) == {"图片1", "视频1"}:
             refs = n["generation"]["references"]
