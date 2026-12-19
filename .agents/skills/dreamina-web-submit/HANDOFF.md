@@ -94,3 +94,14 @@
 4. **`make_report.py` 健壮性**：`recommendation` 允许带备注（如 02B「通过（建议备注：…）」），徽章与「建议通过」计数按前缀归一；详情页分数徽章按档位着色，无评分（生成失败）显示「无评分」。
 5. **SKILL.md**：3.3 增补 watchdog 用法、3.4 增补 validate_results、速查表更新上传确认超时与 `--node-id` 续跑处理。
 6. **仍未固化**：`/tmp/batch_submit.py` 的顺序驱动+resume 映射已由 `run_batch.py --resume-file` 覆盖；评分（A/B/D 主观项）仍由模型看拼图打分后手写 JSON，没有自动评分。
+
+## 6. 1219 批补充（2026-12-19，19 条：15 成片 + 4 条 20115 失败待决策）
+
+本轮新增的经验已固化回技能文档与脚本：
+
+1. **前台守卫（代码）**：`gui/drive.py` 新增 `frontmost_app()`、`chrome_front_url()`、`ensure_chrome_front()`、`detect_blocker_dialog()`；`submit_task.py` 新增 `ensure_fg()` 并在启动与提交前各调用一次（校验前台应用=Chrome、标签 URL 含 `DREAMINA_PROJECT_ID`、无系统弹窗），对应 1219 批 11:10 因 ChatGPT 在前台 + Chrome「本地网络」权限弹窗导致提交连续失败的根因。
+2. **重做清理脚本（新增）**：`scripts/prep_redo.py` 一键归档旧 `submit_results/<id>.json`、`qc_results/<id>.json`、`qc/<id>/`、旧成片，生成只含待重做 id 的 tasks json（status 置 pending），`--rename-old` 把旧节点改名 `旧版<ID>-<tag>-废弃`。解决 `run_batch` 的 `skip ... already submitted`、`collect_outputs` 不覆盖旧成片、`watchdog` 不重跑 QC 三个缓存陷阱。
+3. **SKILL.md**：新增 §3.5「重做（重新生成 / redo）与生成失败处置」（20114 静音重试一次 / 20115 不重试 / GUI 准备失败不算重试 / redo 流程 / 归档约定 / waiter 哨兵）；速查表新增 8 行（前台不对、本地网络弹窗、skip already submitted、旧成片/qc 缓存、waiter 空等、validate total≠和、自动映射误配、多镜头反复重做）；§5 收尾清单扩充。
+4. **gui-playbook.md**：新增 §1.1 前台与系统弹窗、§7 dense 抽帧命令与判读要点、§8 waiter 模板、§9 prep_redo 说明；踩坑表补 31–36。
+5. **qc-rubric.md**：新增 §五「批量执行补充口径」——自动指标仅线索、`sheet_cmp` 右列是映射 src 时间、致命项按量级+实质判定（17-redo5 22.5% 身份回退→有条件通过 79 的判例）、身份回退必查、0.1s 边界抽帧、致命封顶时把分项和压到 59、重做轮次纪律。
+6. **待决策遗留**：04/05/06/16 四条 `errorCode=20115` 生成失败按用户要求**不重试**，`qc_results` 记「生成失败 / 待用户决策」；1219 的 17 号经历主批 + redo2/3/4 共 4 轮致命后，第 5 轮（redo5）79 分有条件通过收尾。

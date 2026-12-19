@@ -9,6 +9,7 @@ description: 即梦（Dreamina）画布网页端「0积分畅用」提交与质�
 
 - 用户账号的「0积分畅用」（无限生成）权益**只在网页画布提交时生效**；CLI 直接提交会扣积分。
 - `/Users/macbook/.local/bin/dreamina-canvas` CLI **仅用于只读监控与下载**：`node ls` / `node show` / `resource download`。**禁止**用 CLI 提交或生成。
+- 唯一允许的 CLI 写操作是**元数据改名**：`node edit video --node-id <nid> --project-id $PID --title "视频NN" --format json`（只改标题，不触发生成、不扣积分；用于统一命名/标记废弃）。
 - 0积分校验以只读 CLI 的 `resources[0].creditsAmount == 0` 为最终证据；网页底栏余额处显示 `✦ 0 1̶0̶8̶`（原价划线、实付 0）。
 
 ## 1. 硬性规则（每次提交前逐条核对）
@@ -40,6 +41,11 @@ description: 即梦（Dreamina）画布网页端「0积分畅用」提交与质�
 ## 3. 标准流程
 
 环境前置：Chrome 已登录并打开目标画布页（如「1217视频-第一批」，PID 默认 `bdf83319-a36d-47d7-b9cd-3281fbb2aa1c`，可用 `DREAMINA_PROJECT_ID` 覆盖）；GUI 工具已编译在 `/tmp/dreamina-gui`（源码 `scripts/gui/*.swift`，`bash scripts/gui/build.sh` 编译）。
+
+**前台硬要求（1219 教训）**：GUI 驱动的点击/截图全是全屏坐标，**只有 Chrome 且当前标签=目标画布在前台时才有效**。`submit_task.py` 启动时与每次点提交前都会调用 `ensure_fg()`：`osascript activate` Chrome → 校验前台应用 == `Google Chrome` → 校验当前标签 URL 含 `DREAMINA_PROJECT_ID` → 截图 OCR 检测系统弹窗（Chrome 本地网络权限等），任一不满足直接 Fail 并说明原因。
+- 报「前台应用不是 Google Chrome」：把画布 Chrome 切回前台后重跑（driver 不支持后台窗口点击）。
+- 报「检测到系统弹窗」：人工关掉弹窗——macOS 的「允许“Google Chrome”查找本地网络中的设备?」点「**不允许**」即可（不影响即梦）。
+- 该守卫加入前，这类问题会伪装成「find_plus 未定位到 + 按钮」「未找到上传参考内容菜单」「新建节点失败：CLI 未出现新节点」；**遇到这类连续失败先截屏看前台与弹窗**，不要盲目重试。
 
 ### 3.1 扫描任务
 
@@ -114,6 +120,42 @@ python3 scripts/make_report.py --results-dir /tmp/qc_results --qc-dir /tmp/qc --
 
 `qc_video.py` 产出 `metrics.json` + 4 张拼图；人工/多模态按 `references/qc-rubric.md` 评分后把结论写入 `/tmp/qc_results/<id>.json`（字段见 HANDOFF.md），`make_report.py` 汇总为 `<task_root>/qc-report.html`（内部也会先跑一遍 `validate_results.validate_results` 打印告警，不阻断出报告）。`recommendation` 允许带备注（如 `通过（建议备注：…）`），报告按前缀识别徽章与档位。
 
+### 3.5 重做（重新生成 / redo）与生成失败处置
+
+**何时重做、何时不重做（1219 批用户口径）**
+| 情形 | 处置 |
+|---|---|
+| 质检 <60 或命中致命项（`recommendation: 重新生成`） | 新建节点重新生成（redo）；旧记录/旧成片/旧节点全部归档改名 |
+| 生成失败 `errorCode=20114`（音频版权校验失败） | 允许用**去音轨静音参考**重试**一次**：`ffmpeg -y -i 视频1.mp4 -an -c:v copy /tmp/retry_<id>/视频1.mp4`，把该任务的 `video` 指到静音文件后 `run_batch --only <id>`；仍失败则按生成失败记录 |
+| 生成失败 `errorCode=20115` 或其它生成失败（版权/审核等） | **一律不重试**，在 `qc_results/<id>.json` 记 `status: 生成失败`、`error_code`、`recommendation: 待用户决策`，继续处理其它任务 |
+| GUI 准备阶段失败（底栏 OCR/时长弹窗/find_plus/上传/新增节点失败，还没提交生成） | 不算「生成重试」，可重新 `run_batch`；先排查前台/弹窗/草稿残留（见上节） |
+| 重做后仍致命 | 继续下一轮 redo（无积分成本，单次约 14–45 分钟）；每轮归档并记录；多镜头/火焰/叠字类复杂提示词可能要做 4–5 轮（1219 的 17 号共 5 次生成，第 5 次 79 有条件通过） |
+
+**redo 标准流程（务必先归档，否则脚本会静默跳过）**
+```bash
+cd .agents/skills/dreamina-web-submit/scripts
+export DREAMINA_PROJECT_ID=<projectId>
+# 0) 旧轮评分已写入 qc_results/<id>.json 并 validate 通过（致命封顶 59 时分项和必须压到 59，见 §4）
+# 1) 一键归档旧记录 + 旧评分 + 旧 qc 目录 + 旧成片，并生成只含待重做 id 的 tasks json；旧节点改名
+python3 prep_redo.py --tasks /tmp/tasks_<batch>.json --ids 17 --tag redo4 \
+    --out /tmp/tasks_<batch>_redo4.json --rename-old
+# 2) 后台重新提交（submit_task 会等运行中的任务 idle 后再点提交，可提前准备下一个）
+nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
+    --results-dir /tmp/submit_results_<batch> --log-dir /tmp/logs_<batch> \
+    > /tmp/logs_<batch>/run_batch_redo4.log 2>&1 &
+# 3) 看门狗常驻会自动下载新片并重跑 QC（前提：旧成片与旧 qc/<id>/ 已归档）
+```
+
+踩坑与约定（全部来自 1219 实践）：
+- `run_batch.py` 只要 `<results-dir>/<id>.json` 存在就打印 `skip <id>: already submitted` 并直接 `ALL DONE`——旧提交记录被归档前，重做不会提交。
+- `collect_outputs.py` 遇到任务目录已有 `video-<id>-output.mp4`（>100KB）不会覆盖——旧成片必须先移走，否则新片下不来。
+- `watchdog.py` 只在 `<qc-dir>/<id>/metrics.json` 不存在时才跑 QC——旧 `qc/<id>/` 必须归档，才会对新片重跑。
+- 归档约定（`prep_redo.py` 自动生成）：`<results-dir>_archive/<tag>_<id>/{<id>.json, qc_<id>.json}`、`<qc-dir>_archive/<id>_<tag>/`、`<results-dir>_archive/videos/video-<id>-output-<tag>.mp4`。
+- 归档后 `validate_results.py` 的任务数会暂时少一条（N-1，属正常），新评分写入后恢复 N；`watchdog` 会同步把报告刷新为 N-1 再回到 N。
+- 旧节点命名：重做后旧成片节点 → `旧版<ID>-<tag>-废弃`（`prep_redo.py --rename-old`）；最早的失败/废弃节点 → `旧版<ID>-废弃1`、`草稿XX-废弃`；最终成片节点统一 `视频NN`。
+- 等待脚本（waiter）不能只等 `<results-dir>/<id>.json`：GUI 提交失败不会写 json，会白等（曾空等 1 小时）。哨兵至少 4 类：submit json 出现 / `submit_<id>.log` 或 `run_batch_*.log` 出现 `FAIL` / 新成片+`qc/<id>/metrics.json` 就绪 / `node show` 状态 `failed`（记录 errorCode）。
+- 每轮重做后把状态追加到 `/tmp/redo_<batch>.txt`（哪条、第几轮、节点、结果分/结论），便于跨会话续跑。
+
 ## 4. 常见问题与注意事项（速查）
 
 | 现象 | 原因 | 解决 |
@@ -142,14 +184,23 @@ python3 scripts/make_report.py --results-dir /tmp/qc_results --qc-dir /tmp/qc --
 | 半成品草稿续跑卡在「打开的不是目标节点」/提示词校验 | 草稿已有参考或部分提示词，`_compose_matches` 严格比对归属/内容 | 优先**新建节点**重跑（最稳，旧草稿改名为 `草稿XX-废弃`）；仅在确认 compose 就是目标节点时，用 `submit_task.py --node-id <nid> --resume-loose` 跳过归属校验，脚本仍会重填并逐字符校验提示词 |
 | 废弃草稿与成片节点标题混乱（视频 1/视频 4/视频 5 之类） | 新建节点初始标题不可控、OCR 改名偶发失败 | `dreamina-canvas node edit video --node-id <nid> --project-id $PID --title "视频NN" --format json` 只改标题不触发生成；废弃草稿统一 `草稿XX-废弃`，成片节点统一 `视频NN`，改完 `node ls` 复核 |
 | 换装/分阶段任务缺阶段细节（如 07 女仆头饰在原片 5.4s 出现、成片到 7.34s 才出现） | 2fps 抽样与接触表只覆盖整秒附近，5.4s 这种阶段起点容易漏看 | 质检时对阶段边界（如 5.4s / 7.367s）额外抽 ±0.3s 逐帧对比原片与成片；蓝发占比后段明显下降时核查是否换装后发长/发量变化 |
+| 提交连续报「新建节点失败：CLI 未出现新节点」/「find_plus 未定位到 + 按钮」/「未找到上传参考内容菜单」 | **前台不是 Chrome 目标画布**（用户切到别的 app，或 macOS 权限弹窗挡住）；全屏坐标点击落到别的窗口 | `ensure_fg()` 已内置于 `submit_task.py`（activate Chrome + 校验前台应用 + 校验标签 URL 含 projectId + OCR 检测系统弹窗）；遇到此类报错先看 `screencapture -x` 截屏确认前台/弹窗，别盲目重试 |
+| 屏幕上弹「允许“Google Chrome”查找本地网络中的设备?」 | macOS 首次触发 Chrome 本地网络权限询问，会盖住画布并吃掉所有点击（1219 曾导致 11:10 提交失败） | 点「不允许」即可（OCR 找「不允许」按钮中心点击，或人工点），无需授权；之后 `osascript -e 'tell application "Google Chrome" to activate'` 把画布切回前台 |
+| 重做时 `run_batch.py` 打印 `skip <id>: already submitted` 立即 `ALL DONE` | `<results-dir>/<id>.json` 仍存在 | 先 `prep_redo.py` 归档旧提交记录/评分/qc/成片再跑 |
+| 重做后看门狗不下载新片 / 成片还是旧的那条 | 旧 `video-<id>-output.mp4` 存在时 `collect_outputs` 不覆盖；旧 `qc/<id>/metrics.json` 存在时 watchdog 不重跑 QC | `prep_redo.py` 会同时归档旧成片和旧 qc 目录（见 §3.5） |
+| 等待脚本/提醒空等到超时（如 1 小时） | waiter 只等 `<results-dir>/<id>.json`，但 GUI 提交失败没有 json、或节点 failed 没有成片 | waiter 同时监控 4 类哨兵：submit json / submit log `FAIL` / 成片+metrics.json / node `failed`（模板见 gui-playbook §7） |
+| `validate_results.py` 警告 `scores.total != 维度和` | 致命项把 total 封顶 59 但分项和仍 >59 | 把 A–E 分项压到和 = 59（保持各项相对权重与事实一致），validate 0 warnings |
+| 自动时间轴映射的 jumps/切点缺失与目视不符 | 2fps 灰度相关在相似画面（火焰、锅盖、同一厨房背景）会互相误配（如把 out 火焰配到 src 另一段火焰）；`sheet_cmp.jpg` 右列是「映射到的 src 时间」帧，不是同一时刻 | 用 0.25s dense 抽帧网格逐段目视核对（命令见 gui-playbook §6）；切点/身份边界再抽 0.1s 级帧确认；结论以目视 + 强切点/covered_frac 为准 |
+| 多镜头+火焰+叠字提示词反复出现时间轴错乱/身份回退（17 号连续 4 轮致命） | 多段硬切 + 火焰/特写/近景相似镜头，模型容易拉长首段、复用后段镜头或回退原人物 | 每轮按 rubric 如实评分并归档（禁降标准）；复杂条目可重做多轮（17 第 5 次 79 有条件通过）；重做轮次与节点名写入 `/tmp/redo_<batch>.txt` |
 
 更多 GUI 细节（OCR 裁剪放大、坐标换算、按键码、弹窗偏移等）见 `references/gui-playbook.md`；评分标准见 `references/qc-rubric.md`。
 持续维护：遇到新卡点先解决，再把「现象/原因/解决」补进上表与 gui-playbook。
 
 ## 5. 批次收尾检查清单
 
-1. `validate_results.py --results-dir <qc_results_dir>` 输出 `N tasks, 0 errors, 0 warnings`（N = 任务总数）。
-2. `qc-report.html` 已刷新且行数 = 任务总数，逐条核对评分/结论档位。
-3. 每个任务目录的 `video-<ID>-output.mp4` 均存在，sha256 与 `qc_results` 记录一致。
-4. 无残留后台进程：`ps aux | grep -E "watchdog.py|submit_task.py|run_batch.py"` 结果为空；确认报告已刷新后停掉 watchdog。
-5. 画布统一命名：成片节点 `视频NN`、失败/废弃节点 `草稿XX-废弃` 或保留失败节点作历史；`node ls` 复核。
+1. `validate_results.py --results-dir <qc_results_dir>` 输出 `N tasks, 0 errors, 0 warnings`（N = 任务总数；致命封顶 59 的条目分项和必须 = 59，否则会出 warning）。
+2. `qc-report.html` 已刷新且行数 = 任务总数，逐条核对评分/结论档位（`grep -c "<tr"` 与逐行检查 17/19 这类重做条目确为最新一轮）。
+3. 每个「已生成」任务目录的 `video-<ID>-output.mp4` 均存在且大小正常、sha256 与 `qc_results` 一致；`生成失败` 任务无成片属预期（`qc_results/<id>.json` 里 `status=生成失败`、`recommendation=待用户决策`）。
+4. 无残留后台进程：`ps aux | grep -E "watchdog.py|submit_task.py|run_batch.py"` 结果为空；后台 waiter/等待脚本也全部退出；确认报告已刷新后再停 watchdog。
+5. 画布统一命名：最终成片节点 `视频NN`、历史节点 `旧版<ID>-...-废弃` / `旧版<ID>-废弃1`、空草稿 `草稿XX-废弃`；`node ls` 复核且无 `running` 节点。
+6. 归档可回溯：`<results-dir>_archive/`、`<qc-dir>_archive/`、`<results-dir>_archive/videos/` 保留每轮重做的旧记录与旧成片；工作区是否有未提交的脚本修复（不擅自 commit，报告给用户）。

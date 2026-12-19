@@ -14,6 +14,19 @@ Python 封装：`scripts/gui/drive.py`（下文 `G.xxx`）。
 - 输入数字：`G.type_digits('9')`（不要用 setclip 粘贴到数字输入框）。
 - 原生文件对话框：`Cmd+Shift+G` → 粘贴**完整文件路径** → `Return`（选中文件，蓝色高亮，打开按钮可用）→ `Return`（打开）。只给文件夹路径+手动点列不可靠。
 
+## 1.1 前台应用与系统弹窗（1219 新增，必看）
+
+驱动全部用**全屏坐标**点击 + 全屏截图 OCR，所以：
+- **只有 Chrome（且当前标签=目标画布）在最前时操作才有效**；否则点击打到别的 app（即便目标窗口"在后面"）。
+- 辅助函数（`scripts/gui/drive.py`）：
+  - `G.frontmost_app()` → `System Events … frontmost …` 返回前台 app 名；
+  - `G.chrome_front_url()` → Chrome 第 1 个窗口当前标签 URL（校验含 `projectId`）；
+  - `G.ensure_chrome_front()` → `osascript -e 'tell application "Google Chrome" to activate'` 后返回前台 app 名；
+  - `G.detect_blocker_dialog()` → 截图 OCR 命中 `BLOCKER_HINTS`（`查找本地/本地网络/是否允许/允许“Google Chrome”/打开“系统设置”/屏幕录制/辅助功能`）返回命中项。
+- `submit_task.py::ensure_fg()` 在启动与每次提交前调用：前台不是 Chrome → Fail；标签 URL 不含 `DREAMINA_PROJECT_ID` → Fail；命中弹窗关键词 → Fail 并提示关闭。
+- macOS 弹窗判例：「允许“Google Chrome”查找本地网络中的设备?」出现在屏幕中央（OCR：`允许“Google Chrome”查找本地` cy≈311、`不允许`≈(806,417)pt、`允许`≈(923,417)pt）。建议点**不允许**；关闭后 `screencapture -x` 确认画布恢复，必要时再 activate Chrome。
+- 手动切前台：`osascript -e 'tell application "Google Chrome" to activate'`；如 Chrome 有多个窗口/标签，用 `osascript -e 'tell application "Google Chrome" to set active tab index of window 1 to <i>'` 或先人工点目标画布页。
+
 ## 2. 定位器（抗缩放/抗平移）
 
 画布缩放会随节点数量/自动适配变化（观测过 24%→50%→37%），**禁止硬编码世界→屏幕变换**。
@@ -96,3 +109,60 @@ Python 封装：`scripts/gui/drive.py`（下文 `G.xxx`）。
 | 28 | 点「+」没弹出上传参考菜单，或原 OCR 区找不到「上传参考内容」 | 面板高度/焦点变化，单次点击未命中或 OCR 区域偏小 | `_open_dialog_for` 重试 3 次：每次重新截图、`find_plus` 重定位，OCR 区扩大到 `(px±260, py-360 ~ py+30)`，失败先 `Esc`；点击菜单项后再走原生对话框状态机 |
 | 29 | 半成品草稿续跑报「打开的不是目标节点」/提示词归属校验失败 | 草稿已有参考、时长或部分提示词，但 CLI 中 prompt 仍为空/不同，`_compose_matches` 严格校验拦住续跑 | 首选新建节点重跑；必须续跑时用 `submit_task.py --node-id <nid> --resume-loose` 跳过 compose 归属校验（仍需确认当前 compose 就选中的目标卡片），脚本照常重填提示词并做 CLI 逐字符校验 |
 | 30 | 画布节点标题杂乱（`视频 1`/`视频 4`/`视频 5`）或需批量标识废弃草稿 | 新建节点自动标题不定、OCR 双击改名偶尔失败 | 只读/元数据 CLI 可安全改名：`dreamina-canvas node edit video --node-id <nid> --project-id $PID --title "视频NN" --format json`（不触发生成、不扣积分），改完 `node ls` 复核 |
+| 31 | **前台不是 Chrome 导致所有 GUI 操作打空** | 连续报「find_plus 未定位到 + 按钮」「未找到上传参考内容菜单」「新建节点失败：CLI 未出现新节点」，且任务几秒内 FAIL；截屏发现前台是别的 app（ChatGPT 等） | `ensure_chrome_front()` / `osascript … activate`；`submit_task.ensure_fg()` 已内置前置校验（含标签 URL 校验），失败信息直接指出前台应用 |
+| 32 | Chrome 本地网络权限弹窗挡住画布 | 屏幕中央系统弹窗「允许“Google Chrome”查找本地网络中的设备?」，底栏 OCR 找不到、点击全失效 | OCR 找「不允许」按钮点击（或人工关）；之后激活 Chrome。`detect_blocker_dialog()` 会自动识别并 Fail 提示 |
+| 33 | `run_batch` 重做时 `skip <id>: already submitted` | `<results-dir>/<id>.json` 还在 | 用 `scripts/prep_redo.py` 归档旧记录/评分/qc/成片并生成只含重做 id 的 tasks json（会把 status 重置为 pending） |
+| 34 | 重做后下载/质检不更新 | `collect_outputs` 见到旧 `video-<id>-output.mp4`(>100KB) 直接跳过；`watchdog` 见到旧 `qc/<id>/metrics.json` 不重跑 | `prep_redo.py` 同时归档旧成片与旧 qc 目录；`watchdog` 下一轮自然重新下载+跑 QC |
+| 35 | 等待脚本空等 | 只等 submit json；GUI 提交失败不写 json | waiter 加 4 类哨兵：json 出现 / log `FAIL` / 成片+metrics.json / node failed（模板见 §8） |
+| 36 | 多模态/自动映射误判时间轴 | 火焰/锅盖/同厨房等相似镜头使 2fps 灰度相关误配（把 out 段火焰配到 src 的另一段火焰），`sheet_cmp` 右列是「映射 src 时间」帧而非同一时刻 | 用 §7 的 0.25s dense 网格目视核对，切点边界用 0.1s 级抽帧确认；结论写清「自动映射 ×××，目视 ×××」 |
+
+## 7. 质检目视核对命令（0.25s dense 网格 / 边界帧）
+
+`qc_video.py` 的 8 帧接触表跨度太大，且 `sheet_cmp.jpg` 右列取的是**自动映射到的 src 时间**（相似镜头会配错）。出现 jumps、缺失切点、身份回退争议时，按下面命令逐段核对（160~200px 宽，11×4 拼图 ≈ 0–10.75s @0.25s）：
+
+```bash
+cd "<任务目录>"
+# 0.25s 步长 dense 网格（out/src 各做一份）
+rm -rf /tmp/insp/<id>/q && mkdir -p /tmp/insp/<id>/q
+i=0; for t in $(python3 -c "print(' '.join(f'{x/4:.2f}' for x in range(0,44)))"); do
+  ffmpeg -y -loglevel error -ss $t -i video-<id>-output.mp4 -frames:v 1 -vf "scale=160:-1" /tmp/insp/<id>/q/$(printf %02d $i).jpg
+  i=$((i+1)); done
+cd /tmp/insp/<id>/q && ffmpeg -y -loglevel error -pattern_type glob -i '*.jpg' -vf "tile=11x4" -frames:v 1 /tmp/insp/<id>/dense_out.jpg
+# 原片同理（-i 视频1.mp4 → dense_src.jpg）后并排看
+
+# 切点/身份回退边界：0.1s 级单帧
+for t in 0.8 1.0 1.05 1.1 7.4 7.5 7.55 7.6; do
+  ffmpeg -y -loglevel error -ss $t -i video-<id>-output.mp4 -frames:v 1 -vf "scale=200:-1" /tmp/insp/<id>/b/t_$t.jpg; done
+```
+
+判读要点：① 按提示词分段时间逐段核对（如 0–0.05 火焰 / 0.05–6.017 备菜 / 6.017–7.55 火焰 / 7.55–8.5 锅盖菜品 / 8.5–9.45 近景 / 9.45+ 试吃）；② 火焰/特写等「无人镜头」也要看人物发色是否被替换（原片棕发回退是常见扣分点）；③ 强切点实际位置用边界帧判定（如 1.05s、7.55s），别用 1.5s 间隔抽样的假象；④ 蓝发占比（`blue`）只看可见人物段，厨房白背景/青蓝衣服会抬高基线。
+
+## 8. 后台等待脚本模板（waiter）
+
+必须同时监控 4 类哨兵，避免「任务已失败但脚本空等」或「GUI 提交失败没有 json」：
+
+```bash
+#!/bin/bash
+# wait_<batch>.sh — 等待某任务出片+QC 或失败；变量按需替换
+export DREAMINA_PROJECT_ID=<projectId>
+CLI=/Users/macbook/.local/bin/dreamina-canvas
+TASK_DIR="<任务目录>"; ID=<id>; TAG=<tag>; NID=<nodeId>
+while true; do
+  if [ -f /tmp/qc_<batch>/$ID/metrics.json ] && [ -f "$TASK_DIR/video-$ID-output.mp4" ]; then
+    echo "READY $ID: downloaded+qc $(date +%H:%M:%S)"; break; fi
+  if [ -f /tmp/submit_results_<batch>/$ID.json ]; then
+    st=$($CLI node show --node-id $NID --project-id $DREAMINA_PROJECT_ID --format json | python3 -c "import sys,json
+d=json.load(sys.stdin); n=d['data']['nodes'][0]['node']; r=(n.get('resources') or [{}])[0]; print(n.get('status'), r.get('errorCode',''))")
+    case "$st" in failed*) echo "FAILED $ID GEN: $st $(date +%H:%M:%S)"; break;; esac
+  elif grep -q "FAIL $ID" /tmp/logs_<batch>/run_batch_$TAG.log 2>/dev/null; then
+    echo "FAILED $ID SUBMIT: $(tail -3 /tmp/logs_<batch>/submit_$ID.log | tr '\n' ' ')"; break
+  fi
+  sleep 30
+done
+```
+
+运行用后台任务并设足够 `timeout_ms`（如 7200000）；完成后看输出再评分。
+
+## 9. 重做清理脚本（prep_redo.py）
+
+`scripts/prep_redo.py` 自动完成：归档 `submit_results/<id>.json`、`qc_results/<id>.json`、`qc/<id>/`、任务目录旧成片 → 生成只含待重做 id 的 tasks json（status 置 pending）→ 可选 `--rename-old` 把旧节点改名 `旧版<ID>-<tag>-废弃`。用法见 SKILL.md §3.5。

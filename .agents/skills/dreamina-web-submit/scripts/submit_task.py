@@ -67,8 +67,50 @@ def node_show(nid, tries=4):
     return None
 
 
+def cli_rename_node(nid, new_title):
+    """用元数据 CLI 改节点标题（不触发生成、不扣积分），避免 GUI 双击标题在缩放/平移的画布上失手。"""
+    try:
+        r = subprocess.run([CLI, "node", "edit", "video", "--node-id", nid, "--project-id", PID,
+                            "--title", new_title, "--format", "json"],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        log(f"cli rename failed: {e}")
+        return False
+    if r.returncode != 0:
+        log(f"cli rename failed rc={r.returncode}: {(r.stderr or r.stdout).strip()[:240]}")
+        return False
+    time.sleep(0.8)
+    now = node_show(nid) or {}
+    if now.get("title") == new_title:
+        log(f"rename ok (cli): {new_title!r}")
+        return True
+    log(f"cli rename verify failed: title={now.get('title')!r}")
+    return False
+
+
 def log(msg):
     print(f"[submit] {msg}", flush=True)
+
+
+def ensure_fg():
+    """GUI 按全屏坐标操作：确认 Chrome 在前台且当前标签=目标画布、无系统弹窗遮挡；否则 fail-fast。
+
+    教训（1219 批）：用户切到别的 app（如 ChatGPT）或 macOS 弹出「允许 Chrome 查找本地网络中的设备?」
+    时，所有点击都落到别的窗口，表现为「find_plus 未定位到 + 按钮」「未找到上传参考内容菜单」
+    「新建节点失败：CLI 未出现新节点」等误导性报错——真实原因是前台不对。
+    """
+    front = G.ensure_chrome_front()
+    if front != "Google Chrome":
+        raise Fail(f"前台应用不是 Google Chrome（当前={front!r}）：GUI 点击会打到别的窗口，"
+                   f"请先把即梦画布所在的 Chrome 窗口切回前台再重试")
+    url = G.chrome_front_url()
+    if PID not in (url or ""):
+        raise Fail(f"Chrome 当前标签不是目标画布（URL={url!r}，期望包含 projectId={PID}）："
+                   f"请切到对应画布标签，或检查 DREAMINA_PROJECT_ID 是否正确")
+    blockers = G.detect_blocker_dialog()
+    if blockers:
+        raise Fail("检测到系统弹窗遮挡浏览器：" + "；".join(i["text"] for i in blockers[:3])
+                   + " → 请人工关闭该弹窗（Chrome 本地网络权限弹窗点「不允许」即可）后重跑")
 
 
 def read_clipboard():
@@ -275,7 +317,13 @@ def ensure_compose_open(nid, title=None, verify=True):
 
     注意：画布上任意时刻最多一个 compose 面板，它可能残留自上一个节点或上次提交，
     所以进入时若有 compose 必须先收起，再按标题定位目标卡片并打开，随后用提示词内容校验归属。
+    特例：目标节点已有较长提示词，且当前打开 compose 的编辑器内容与其匹配，直接复用（避免重复定位卡片）。
     """
+    n = node_show(nid) or {}
+    plain = re.sub(r"\{\{[^}]+\}\}", "", (n.get("generation") or {}).get("prompt", "") or "").strip()
+    if plain and len(plain) >= 8 and compose_open() and verify:
+        if _compose_matches(nid, G.ocr(G.screenshot())):
+            return
     if compose_open() and not close_compose():
         raise Fail("无法收起当前 compose，拒绝在未知节点上继续")
     if not title:
@@ -556,11 +604,19 @@ def _duration_cands(sh, items):
         return cands
     out = []
     for i in items:
-        if re.search(r"\d+\s*[sS]", i["text"]):
+        if re.search(r"\d", i["text"]):
             x0 = i["cx"] - i["w"] / 2 - 8
             x1 = i["cx"] + i["w"] / 2 + 44
             sub = G.ocr_region(sh, x0, i["cy"] - 14, x1, i["cy"] + 14, upscale=4)
-            out += [j for j in sub if pat.match(j["text"].strip())]
+            found = [j for j in sub if pat.match(j["text"].strip())]
+            if found:
+                out += found
+                continue
+            # 新版底栏把「全能参考 12s」合并成一项且 s 被 OCR 误读（如「～15g～」「～125～」），
+            # 无法靠文本匹配时直接给该项右段（时长段）一个可点击中心
+            if "参考" in i["text"] and re.search(r"\d", i["text"]):
+                out.append({"text": i["text"], "cx": i["cx"] + i["w"] * 0.32,
+                            "cy": i["cy"], "w": 20.0, "h": i.get("h", 14), "conf": 1.0})
     return out
 
 
@@ -614,6 +670,10 @@ def set_duration(nid, target):
         n = node_show(nid)
         got = (n or {}).get("generation", {}).get("durationSeconds")
         if got == target:
+            # 新版弹窗回车后不会自动消失，确认仍在则 Esc 关闭（避免后续点击被弹窗遮挡）
+            if any("选择视频生成时长" in i["text"] for i in G.ocr(G.screenshot())):
+                G.key("escape")
+                time.sleep(0.5)
             log(f"duration set to {got}s")
             return
         G.key("escape")
@@ -723,16 +783,27 @@ def read_toast(path):
     return None
 
 
-def wait_canvas_idle(exclude, timeout=2700):
+def wait_canvas_idle(exclude, timeout=7200):
     """「无限生成」最多同时 1 个任务：等待除 exclude 外的所有节点结束。"""
     t0 = time.time()
     logged = False
     while time.time() - t0 < timeout:
-        busy = [i for i in node_ls() if i.get("status") in BUSY_STATUSES and i["nodeId"] != exclude]
+        items = node_ls()
+        if not items:
+            # CLI 偶发超时/解析失败会返回空列表，这不是画布空闲；继续等下一轮
+            time.sleep(5)
+            continue
+        busy = [i for i in items if i.get("status") in BUSY_STATUSES and i["nodeId"] != exclude]
         if not busy:
-            if logged:
-                log("canvas idle, ready to submit")
-            return True
+            # 连续两次确认空闲，避免瞬态误判（误判会导致在别的任务仍运行时点提交）
+            time.sleep(4)
+            items2 = node_ls()
+            busy2 = [i for i in items2 if i.get("status") in BUSY_STATUSES and i["nodeId"] != exclude]
+            if items2 and not busy2:
+                if logged:
+                    log("canvas idle, ready to submit")
+                return True
+            continue
         if not logged:
             log("waiting for running task(s): " + ", ".join(f"{i.get('title')}({i.get('status')})" for i in busy))
             logged = True
@@ -758,19 +829,44 @@ def submit(nid, target, timeout=20):
         attempt += 1
         if not wait_canvas_idle(nid):
             raise Fail("等待其他生成任务结束超时")
+        ensure_fg()  # 等待期间用户可能切走 app / 弹出系统弹窗，点击前再确认一次
+        time.sleep(1.5)  # 让画布 UI 从上一个任务结束的刷新中稳定
         sh = G.screenshot()
-        items = G.ocr(sh)
-        t = next((i for i in items if "积分畅用" in i["text"]), None)
+        t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
         if t is None:
-            raise Fail("底栏未找到「0积分畅用」文本")
+            # 偶发：任务状态切换瞬间面板重绘/遮挡导致 OCR 未识别，重试几次；仍没有则尝试重新打开目标节点 compose
+            for _ in range(3):
+                time.sleep(1.5)
+                sh = G.screenshot()
+                t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+                if t:
+                    break
+        if t is None:
+            log("底栏未找到「0积分畅用」文本，尝试重新打开目标节点 compose")
+            try:
+                n0 = node_show(nid) or {}
+                ensure_compose_open(nid, n0.get("title"))
+            except Exception as e:
+                log(f"重新打开 compose 失败: {e}")
+            time.sleep(1.0)
+            sh = G.screenshot()
+            t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+        if t is None:
+            dbg = f"/tmp/submit_no_bar_{nid}.png"
+            shutil.copy(sh, dbg)
+            raise Fail(f"底栏未找到「0积分畅用」文本（截图 {dbg}）")
         on = G.toggle_on(sh)
         if on is None:
             raise Fail("底栏未找到「0积分畅用」文本")
         if not on:
-            G.click(t["cx"] - 39, t["cy"])
-            time.sleep(0.6)
-            sh = G.screenshot()
-            on = G.toggle_on(sh)
+            # OCR 文本中心可能因合并识别偏右，多点位尝试点击开关
+            for dx in (-80, -100, -60, -120, -45):
+                G.click(t["cx"] + dx, t["cy"])
+                time.sleep(0.6)
+                sh = G.screenshot()
+                on = G.toggle_on(sh)
+                if on:
+                    break
             if not on:
                 raise Fail("「0积分畅用」开关无法打开")
             log("toggle switched ON")
@@ -778,7 +874,18 @@ def submit(nid, target, timeout=20):
             log(f"0积分畅用 toggle is ON (attempt {attempt})")
         pt = G.find_submit(sh, (t["cy"] - 30, t["cy"] + 30))
         if not pt:
-            raise Fail("未找到白色圆形提交按钮")
+            for _ in range(3):
+                time.sleep(1.2)
+                sh = G.screenshot()
+                t2 = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+                if t2:
+                    pt = G.find_submit(sh, (t2["cy"] - 30, t2["cy"] + 30))
+                if pt:
+                    break
+            if not pt:
+                dbg = f"/tmp/submit_no_button_{nid}.png"
+                shutil.copy(sh, dbg)
+                raise Fail(f"未找到白色圆形提交按钮（截图 {dbg}）")
         G.click(*pt)
         t0 = time.time()
         status = None
@@ -819,6 +926,8 @@ def main():
     ap.add_argument("--resume-loose", action="store_true",
                     help="续跑半成品草稿时不要用提示词内容校验 compose 归属（适合已填参考/时长但提示词未完成或需重填的节点）")
     a = ap.parse_args()
+    ensure_fg()
+    log(f"front ok: Google Chrome / project {PID}")
     prompt_text = open(a.prompt, encoding="utf-8").read().strip()
     parts = plan(prompt_text)
     slug = a.slug or a.title
@@ -854,14 +963,17 @@ def main():
     fill_prompt(nid, parts, refs)
     cur = (node_show(nid) or {}).get("title", "")
     if _norm(cur) != _norm(a.title):
-        pos = rename_node(nid, a.title)
-        if pos and pos != "noop":
-            if not open_compose_at(pos, nid):
-                ensure_compose_open(nid, a.title)
-        elif pos is None:
-            log("warn: 改名未完成，继续以当前标题提交")
+        if cli_rename_node(nid, a.title):
+            pass  # CLI 改名不触碰界面，compose 仍打开在目标节点上，直接进入提交
         else:
-            log("title already target")
+            pos = rename_node(nid, a.title)
+            if pos and pos != "noop":
+                if not open_compose_at(pos, nid):
+                    ensure_compose_open(nid, a.title)
+            elif pos is None:
+                log("warn: 改名未完成，继续以当前标题提交")
+            else:
+                log("title already target")
     sub = submit(nid, a.duration)
     out = {"title": a.title, "nodeId": nid, "duration": a.duration, "dir": a.dir, **sub}
     print("RESULT " + json.dumps(out, ensure_ascii=False), flush=True)

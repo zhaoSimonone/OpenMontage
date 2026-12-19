@@ -92,6 +92,39 @@ def screenshot(path="/tmp/dg_shot.png"):
     return path
 
 
+def frontmost_app():
+    """当前前台应用名（全屏坐标点击只对最前面的窗口有效）。"""
+    r = _run(["osascript", "-e",
+              'tell application "System Events" to get name of first application process whose frontmost is true'])
+    return r.stdout.strip()
+
+
+def chrome_front_url():
+    """Chrome 第 1 个窗口当前标签 URL（用于校验是不是目标画布）。"""
+    r = _run(["osascript", "-e",
+              'tell application "Google Chrome" to get URL of active tab of window 1'])
+    return r.stdout.strip()
+
+
+def ensure_chrome_front():
+    """把 Google Chrome 激活到前台并返回前台应用名（GUI 脚本按全屏坐标操作，别的前台 app/弹窗会吃掉点击）。"""
+    _run(["osascript", "-e", 'tell application "Google Chrome" to activate'])
+    time.sleep(0.8)
+    return frontmost_app()
+
+
+# macOS 系统/浏览器弹窗关键词（Chrome 本地网络权限、系统权限、隐私提示等）
+BLOCKER_HINTS = ("查找本地", "本地网络", "是否允许", "允许“Google Chrome”", '允许"Google Chrome"',
+                 "打开“系统设置”", "屏幕录制", "辅助功能")
+
+
+def detect_blocker_dialog(path=None):
+    """截图 OCR 检测遮挡浏览器的系统弹窗；返回命中的 OCR 项（空列表=未发现）。"""
+    path = path or screenshot()
+    items = ocr(path)
+    return [i for i in items if any(k in i["text"] for k in BLOCKER_HINTS)]
+
+
 def ocr(path, filt=None):
     cmd = [f"{BIN}/ocr", path, str(int(SCALE))]
     if filt:
@@ -188,17 +221,19 @@ def toggle_on(path="/tmp/dg_shot.png"):
     im = _pixels(path)
     blue = 0
     total = 0
-    x0 = int((t["cx"] - 75) * SCALE)
-    x1 = int((t["cx"] - 12) * SCALE)
-    y0 = int((t["cy"] - 14) * SCALE)
-    y1 = int((t["cy"] + 14) * SCALE)
+    # 新版底栏 OCR 常把「[开关] 0积分畅用 | ✦ 0 774」合并成一项（中心偏右），窗口向左放宽到 150pt；
+    # 更左侧的蓝色「免积分」徽章不在该窗口内，不会误判
+    x0 = int((t["cx"] - 150) * SCALE)
+    x1 = int((t["cx"] - 5) * SCALE)
+    y0 = int((t["cy"] - 18) * SCALE)
+    y1 = int((t["cy"] + 18) * SCALE)
     for x in range(x0, x1, 3):
         for y in range(y0, y1, 3):
             r, g, b = im.getpixel((x, y))
             total += 1
             if b > 170 and b - r > 70 and g > 90:
                 blue += 1
-    return blue / max(total, 1) > 0.05
+    return blue / max(total, 1) > 0.02
 
 
 def find_submit(path="/tmp/dg_shot.png", cy_range=None):
