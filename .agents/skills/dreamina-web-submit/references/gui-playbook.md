@@ -115,6 +115,10 @@ Python 封装：`scripts/gui/drive.py`（下文 `G.xxx`）。
 | 34 | 重做后下载/质检不更新 | `collect_outputs` 见到旧 `video-<id>-output.mp4`(>100KB) 直接跳过；`watchdog` 见到旧 `qc/<id>/metrics.json` 不重跑 | `prep_redo.py` 同时归档旧成片与旧 qc 目录；`watchdog` 下一轮自然重新下载+跑 QC |
 | 35 | 等待脚本空等 | 只等 submit json；GUI 提交失败不写 json | waiter 加 4 类哨兵：json 出现 / log `FAIL` / 成片+metrics.json / node failed（模板见 §8） |
 | 36 | 多模态/自动映射误判时间轴 | 火焰/锅盖/同厨房等相似镜头使 2fps 灰度相关误配（把 out 段火焰配到 src 的另一段火焰），`sheet_cmp` 右列是「映射 src 时间」帧而非同一时刻 | 用 §7 的 0.25s dense 网格目视核对，切点边界用 0.1s 级抽帧确认；结论写清「自动映射 ×××，目视 ×××」 |
+| 37 | 遮挡后的参考视频上传后草稿里不出现（网页出现橙色「!」） | 参考分辨率非标准（1008x1792、1016x1806） | 先转码 1080x1920/30fps（`ffmpeg -vf "scale=1080:1920:flags=lanczos,fps=30" -an`）再上传；1080x1920 源片可直接传 |
+| 38 | 底栏折叠/续跑报「底栏未找到全能参锚点」或 compose 校验失败 | 底栏折叠成「1个、全」；面板残留 | OCR 找含「全」的底栏项点其右缘（+16pt）展开；确认 compose 已打开后用 `submit_task.py --node-id <nid> --resume-loose` 续跑 |
+| 39 | 提示词芯片插不上/校验不一致反复重试 | GUI 时序 flake | 确认 compose 已打开（底栏 OCR 有「全能参考」/节点已选中）后可用 /tmp 胶水脚本填词+提交；前提不满足绝不能跑（cmd+a/backspace 可能删掉节点） |
+| 40 | 预处理重编码后帧数/时间戳漂移 | ffmpeg 默认 fps/vsync 重采样 | 包装脚本在输出前注入 `-fps_mode passthrough` 后传给 `cover_export.py --ffmpeg`；切前段按 `analyze.py` 的 `post_start_frame` 精确取帧数 |
 
 ## 7. 质检目视核对命令（0.25s dense 网格 / 边界帧）
 
