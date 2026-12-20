@@ -129,3 +129,17 @@
 4. **GUI 踩坑（第三批新）**：① 失败节点标题含「失败」会被 `read_toast` 顶部 OCR 命中 → 误报「上传 视频1 被网页拒绝」（06 a1 因此假失败一次），失败/作废节点一律改名「作废/废弃」（`NN-整片20115作废`、`NN-前段20115作废`）；② 前段提交连续 GUI flake（a1 点时长未出弹窗、a2 chip part1 失败、a3 成功；11 a1 chip part5 失败、a2 成功）→ 串行 loop `MAX_ATTEMPTS=3`＋失败节点改名废弃即可；③ `watchdog.failed_seen` 按 id 去重，同一任务二次失败不再打 `FAILED` 日志，要自己 `node show`/查结果 json；④ 分段重提交前必须归档旧 `<results-dir>/<id>.json`（`_archive/<id>_try1_20115.json`），并改 tasks json 的 `prompt_txt/video/duration/mentions`（06→11、11→5）。
 5. **前段成片 QC 口径**：`run_qc` 的 target_duration 仍按整片 ceil（11 前段 5.088s → duration_ok false）、timeline 映射失效（covered_frac 0、jumps 全误配）→ 手写 `duration_target`=前段整数秒，用 0.1s「原片前段|成片」paired 抽帧逐拍核对；11 前段 88 分：手势简化/4.1–4.8s 未闭眼低头扣 B3/D3、领口轮廓略美颜扣 B2/E1、尾段 0.2s 轻微口型延续记 C3；成片只有前段，交付时注明「后段鬼灭装缺」。
 6. **文档更新**：SKILL.md §3.6 增补 6 条 + 速查表 3 行；gui-playbook.md 踩坑表补 41–44；qc-rubric.md §五 第 9 条补 11 前段判例、新增第 10 条「第三批判例刻度」；本轮未改技能脚本；临时胶水（`loop_b3_pre.py`、`salvage_pre.py`、`qc11_pre.py`/`qc11_pairs.py`、`finish_11.py`、`ffmpeg_passthrough.sh`）留在 /tmp 未固化。
+
+## 9. 1220 第二批补充（2026-12-20，同一 8.4s 原片 × 7 套蓝发服装，7 条全部成功）
+
+根目录 `…/1220视频/素材/第二批/jimeng-bluehair-1220-maki-outfits7-standard-v2`（7 条，单段 8.4s→9s，新画布「1220视频-第二批」PID `0dd40675-1feb-4c4b-9351-282b94ac3ce8`）。结果：通过 02=92、05=93、06=93、07=92；有条件通过 01=80、03=81、04=81（三条原深灰矩形遮挡条 0–9.09s 全程保留未覆盖）。`validate_results.py` 7 tasks 0 errors 0 warnings；`qc-report.html` 7 条；watchdog 已停、loop 已 `=== LOOP DONE`、无残留进程。
+
+本轮固化：
+1. **代码 `submit_task.insert_mention` 加固**：新画布弹层 header「输入“@”引用素材」，候选项在 header 下方约 40px（图片1）/90px（视频1），「视频1」TextOCR conf 常 0.3 → 旧 `conf>=0.5` 等值匹配连续失败。现改为：精确同名(conf>=0.45) → 关键词+尾号 loose → header+(10,40)/(0,88) 偏移兜底点击；`tries=4`。填错行仍由 `fill_prompt` 逐字符校验清空重填兜住。
+2. **新增脚本 `scripts/qc_pairs.py`**：同刻 paired 抽帧（左原片右成片），支持 `--start/--end/--step/--name/--width/--cols`；用于自动 timeline 失效的同源多套整批质检（0.4s 网格 + 0.1s 密集边界）。
+3. **提示词预处理副本**：源提示词 `\n\n` 空行会被网页折叠 → `<root>/.prep_1220_b2/<id>/prompt_web.txt` 只留单 `\n`；文本段以 `\n` 落尾紧接芯片时换行被吃 1 字（got 1044 vs exp 1045）→ 改成 `节奏。@视频1`。源 TXT 未改，tasks 的 `prompt_txt` 指向副本。
+4. **串行 loop 提交**：`MAX_ATTEMPTS=3`，GUI 假失败（no popup header / ref failed / 文件对话框未出现）后把新节点改名 `废弃-<id>-cN` 再重试；本批 11 次失败（01×6、02×3、04/05 各 1）全部被吸收，7/7 成功、`creditsAmount=0`。单条 22–34 分钟（07 34 分钟仍成功）。
+5. **质检口径（遮挡条覆盖）**：提示词明确写「以新衣料覆盖原黑色遮挡条区域、不要出现独立黑条」，实测 4/7 干净覆盖、3/7 仍保留；qc-rubric §五 新增第 11 条「第四批判例刻度」：贯穿全片 100% 留条但不触发致命 → 80–81 有条件通过（D1 3 / D2 1 / B2 3），覆盖成功 → 92–93 通过；并写明 24fps `freeze_frac 0.2` 与 C3 口径。
+6. **文档更新**：SKILL.md 新增 §3.7 + 速查表 6 行 + §5 第 5 条补 `废弃-<id>-cN`；gui-playbook.md 踩坑 45–48 + 新增 §10 `qc_pairs.py`；qc-rubric.md §五 新增第 11 条；本节。
+7. **临时胶水未固化**：`/tmp/prep_1220_b2/{robust_submit.py,loop_robust.py,qc_pair.py,qc_dense.py}` 留在 /tmp；robust_submit 的 loose/兜底逻辑已并入 `insert_mention`，loop 逻辑可按下一条命令重搭。`/tmp/qc_1220_b2/`、`/tmp/qc_results_1220_b2/`、`/tmp/submit_results_1220_b2/` 保留作证据。
+8. **待用户决策**：01/03/04 遮挡条未覆盖（80/81）——按 1219 用户口径「失败/低分不重试」暂不返工；如要返工建议先预处理把原条抹平再生成。下一批候选：`1220视频/素材/第一批/jimeng-bluehair-1220-batch1-standard`（19 条，仅准备素材未处理，待用户确认）。

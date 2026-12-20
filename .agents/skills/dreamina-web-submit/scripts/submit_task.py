@@ -704,7 +704,17 @@ def _clean_ref_ocr(text):
     return re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", str(text or "").strip())
 
 
-def insert_mention(name, tries=3):
+def insert_mention(name, tries=4):
+    """点击 @ 引用弹层里的候选行。
+
+    1220 经验：弹层里「视频1」的 TextOCR 置信度常只有 0.3（旧阈值 >=0.5 会连续失败），
+    新画布弹层 header 为「输入“@”引用素材」，候选项在 header 下方约 40px（图片1）/ 90px（视频1）。
+    匹配顺序：精确同名(conf>=0.45) → 关键词+尾号(loose) → 按 header 相对偏移兜底点击；
+    填错行时 fill_prompt 的逐字符校验仍会清空重填。
+    """
+    kw = "视频" if name.startswith("视频") else "图片"
+    tail = name[-1]
+    fallback_off = {"图片1": (10, 40), "视频1": (0, 88)}.get(name, (0, 60))
     for _ in range(tries):
         G.key(19, "shift")  # '@'
         time.sleep(1.3)
@@ -716,16 +726,24 @@ def insert_mention(name, tries=3):
             G.key("backspace")
             time.sleep(0.35)
             continue
-        cands = [i for i in items if _clean_ref_ocr(i["text"]) == name and header["cy"] < i["cy"] < header["cy"] + 150
-                 and abs(i["cx"] - header["cx"]) < 260 and i["conf"] >= 0.5]
+        near = [i for i in items if header["cy"] - 10 < i["cy"] < header["cy"] + 220
+                and abs(i["cx"] - header["cx"]) < 320]
+        cands = [i for i in near if _clean_ref_ocr(i["text"]) == name and i["cy"] > header["cy"]
+                 and i["conf"] >= 0.45]
         if not cands:
+            cands = [i for i in near if kw in i["text"] and tail in i["text"] and i["cy"] > header["cy"] + 10]
+        if cands:
+            cands.sort(key=lambda i: i["cy"])
+            log(f"chip candidate {name}: ({cands[0]['cx']:.0f},{cands[0]['cy']:.0f}) conf={cands[0]['conf']:.2f}")
+            G.click(cands[0]["cx"], cands[0]["cy"])
+            time.sleep(0.6)
             G.key("escape")
-            time.sleep(0.4)
-            G.key("backspace")
-            time.sleep(0.25)
-            continue
-        cands.sort(key=lambda i: i["cy"])
-        G.click(cands[0]["cx"], cands[0]["cy"])
+            time.sleep(0.35)
+            return True
+        # OCR 没读出候选行：按 header 相对偏移兜底（新画布行高固定）
+        fx, fy = header["cx"] + fallback_off[0], header["cy"] + fallback_off[1]
+        log(f"chip candidate {name}: OCR miss, fallback click ({fx:.0f},{fy:.0f})")
+        G.click(fx, fy)
         time.sleep(0.6)
         G.key("escape")
         time.sleep(0.35)

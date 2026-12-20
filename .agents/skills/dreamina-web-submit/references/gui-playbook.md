@@ -123,6 +123,10 @@ Python 封装：`scripts/gui/drive.py`（下文 `G.xxx`）。
 | 42 | 同一任务二次 failed 时 watchdog 不再打印 `FAILED …` | `failed_seen` 按任务 id 去重，同 id 只提示第一次（如 06 整片失败后再前段失败无日志） | 前段/重做重新提交后自行用 `node show` 或 `<results-dir>/<id>.json` 的 nodeId 查状态；别只等 watchdog 日志 |
 | 43 | 前段提交连续 GUI 假失败（a1 点时长未出弹窗；a2/a3 `@视频1 芯片插入失败 part1/part5`） | 弹窗时机 + 芯片 OCR flake，约 2/3 概率首次不中 | 串行 loop 设 `MAX_ATTEMPTS=3`，每次失败把新建节点改名 `废弃-<id>-pre<k>` 再重试；需人工兜底时复用 `finish_11.py` 式 salvage 脚本（参数 TID/NID：OCR loose 匹配「视频/图片」+尾号、弹层 header 偏移兜底 `图片1(+10,+40)`/`视频1(0,+88)`），填词校验通过后再 `S.submit(NID, duration)` 并写结果 json |
 | 44 | 前段成片 metrics `duration_ok=false`、timeline `covered_frac=0`、jumps 一堆 | `run_qc` 的 target_duration 仍按整片 ceil（如 11 前段 5.088s vs 10）；遮挡参考与原片差异大导致 2fps 灰度相关全误配 | 写 `qc_results` 时 `duration_target` 用前段目标整数秒；用 0.1s「原片前段↔成片」paired 抽帧逐拍核对（11 前段：0–1.3s 同步、1.4s 抬手早 0.15s、1.6–2.7s 手势简化、4.1–4.8s 未闭眼低头） |
+| 45 | 提示词 `\n\n` 空行被折叠、提交后 CLI prompt 偏短；或校验 got 比 exp 少 1 字且差异在 `。\n@视频1` | 网页编辑器折叠连续空行；文本段以 `\n` 结尾紧接芯片时该换行被吃掉 | 预生成归一化 `prompt_web.txt`（仅单 `\n`、芯片前不留换行），把 `tasks.json` 的 `prompt_txt` 指过去；源 TXT 不改 |
+| 46 | 新画布 `@` 弹层里「视频1」TextOCR conf 常 0.3，`insert_mention(conf≥0.5)` 连挂；`[视频1] no popup header` | 弹层 header=「输入“@”引用素材」，候选行在 header 下约 40px（图片1）/90px（视频1）；弹层偶发未出现 | `insert_mention` 已改：精确同名(conf≥0.45) → 关键词+尾号 loose → header+(10,40)/(0,88) 偏移兜底；`no popup header` 时删孤立 `@` 重试（tries=4） |
+| 47 | 串行提交偶发 `no popup header` / `ref failed at part N` / 「点击上传参考内容后原生文件对话框未出现」 | GUI 时序 flake（1220 二批 7 条 11 次失败：01×6、02×3、04/05 各 1） | 串行 loop `MAX_ATTEMPTS=3`：每次失败把新建节点改名 `废弃-<id>-cN`（避开 TOAST_KEYS）再重试；最终 7/7 成功、credits=0 |
+| 48 | 单条生成 >30 分钟仍未出片 | 平台排队/波动（1220 二批 07 用 34 分钟仍 success） | 先 `node ls` 确认仍 `running` 再等；不要提前判失败或重复提交 |
 
 ## 7. 质检目视核对命令（0.25s dense 网格 / 边界帧）
 
@@ -174,3 +178,19 @@ done
 ## 9. 重做清理脚本（prep_redo.py）
 
 `scripts/prep_redo.py` 自动完成：归档 `submit_results/<id>.json`、`qc_results/<id>.json`、`qc/<id>/`、任务目录旧成片 → 生成只含待重做 id 的 tasks json（status 置 pending）→ 可选 `--rename-old` 把旧节点改名 `旧版<ID>-<tag>-废弃`。用法见 SKILL.md §3.5。
+
+## 10. 同刻 paired 抽帧脚本（qc_pairs.py，自动 timeline 失效时用）
+
+```bash
+cd .agents/skills/dreamina-web-submit/scripts
+# 0.4s 同刻 paired 网格（左原片 / 右成片，同 t 秒；原片超时长自动钳到末帧前）
+python3 qc_pairs.py --tasks /tmp/tasks.json --id 05 --out-dir /tmp/qc_05 \
+    --start 0 --end 8.8 --step 0.4 --name cmp_a
+# 0.1s 密集边界（伸手大特写 6.6–7.4s、尾段 8.2–9.05s）
+python3 qc_pairs.py --tasks /tmp/tasks.json --id 05 --out-dir /tmp/qc_05 \
+    --start 6.6 --end 7.4 --step 0.1 --name dense_67
+python3 qc_pairs.py --tasks /tmp/tasks.json --id 05 --out-dir /tmp/qc_05 \
+    --start 8.2 --end 9.05 --step 0.1 --name dense_end
+```
+
+输出 `<out-dir>/<id>/<name>.jpg`（每格左=原片同刻、右=成片；带 `t=秒` 角标）。同源多套换装（外观全变）时 `qc_video.py` 的 2fps 映射整批失效，用此脚本 + `heads.jpg`/`corners.jpg` 目检；另抽 1–2 张全分辨率单帧（`ffmpeg -ss <t> -i video-<id>-output.mp4 -frames:v 1`）确认遮挡条/服装印花等细节。

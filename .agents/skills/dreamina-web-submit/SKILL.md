@@ -183,6 +183,16 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 - **前段成片的 QC 口径**：`watchdog/run_qc` 仍按整片 ceil 算 `target_duration`（11 前段 5.088s → `duration_ok false`），写 `qc_results/<id>.json` 时 `duration_target` 用前段整数秒（5），issues 注明「原片变装点/后段不在本次范围属预期」；自动 timeline 对遮挡+前段全失效（`covered_frac 0`、jumps 全误配），用 0.1s「原片前段|成片」paired 抽帧逐拍核对；成片 24fps/尾段 0.2s 轻微口型延续按 C3 判合理不鬼畜。交付前提醒用户「仅前段、后段缺」，由用户定接受/补后段/放弃。
 - 重启看门狗时把 pid 落盘方便收尾：`nohup python3 scripts/watchdog.py … >> /tmp/watchdog_<batch>.log 2>&1 & echo $! > /tmp/prep_<batch>/watchdog_pid.txt`；收尾 `kill $(cat …)` 后 `pgrep -fl "watchdog.py|wait_node"` 复核为空。
 
+### 3.7 同源多套换装整批（1220 第二批经验：7 条单段 8.4s→9s，7/7 成功）
+
+- **新建独立画布**：`dreamina-canvas canvas create "1220视频-第二批" --yes` 返回新 projectId + webUrl；Chrome 打开后全程 `DREAMINA_PROJECT_ID=<新PID>`，旧画布遗留节点不要复用（会干扰标题 OCR / 点击）。
+- **提示词预处理副本**（源 TXT 不改动）：若源提示词含 `\n\n` 段落空行，网页编辑器会把空行折叠 → 预生成归一化副本 `<root>/.prep_<batch>/<id>/prompt_web.txt`（只留单 `\n`），再把 `tasks.json` 的 `prompt_txt` 指向它。另：文本段以 `\n` 结尾紧接芯片时，编辑器会吃掉那个换行（got 1044 vs exp 1045）→ 把 `…节奏。\n@视频1` 改成 `…节奏。@视频1`（芯片前不留换行）。
+- **`@` 芯片 OCR 低置信度**：新画布弹层 header 为「输入“@”引用素材」，候选项在 header 下方约 40px（图片1）/ 90px（视频1）；「视频1」TextOCR conf 常只有 0.3。`submit_task.insert_mention` 已改为：精确同名(conf≥0.45) → 关键词+尾号 loose → header 相对偏移 (10,40)/(0,88) 兜底点击（填错行仍由 `fill_prompt` 逐字符校验清空重填）。仍偶发 `no popup header`/`ref failed at part`（弹层未出现）→ 用串行 loop：`MAX_ATTEMPTS=3`，每次失败把新建节点改名 `废弃-<id>-cN` 再重试（实测 7 条共 11 个废弃节点：01 六次、02 三次、04/05 各一次，最终全成）。
+- **吞吐与等待**：并发 1，7 条 18:57→21:20（约 2h23m）；单条生成 22–34 分钟（07 用 34 分钟仍成功）。等待自检按 22–25 分钟设；超 30 分钟先 `node ls` 看是否仍 `running`，别提前判死。后一条脚本会先完成上传/填词，再打印 `[submit] waiting for running task(s): 视频NN(running)`，前一条结束即自动提交。
+- **同源多套质检**：外观全变会让整批 2fps 自动映射失效（corr≈0、covered_frac 0、jumps 全误报；偶有部分相关如 0.52）→ 用 `scripts/qc_pairs.py` 做 0.4s 同刻 paired 网格（左原片右成片）+ 6.6–7.4s / 8.2–9.05s 0.1s 密集帧逐拍核对。24fps 成片 `freeze_frac 0.2` 属 pulldown 常态不扣 E2；8.4–9.09s 尾段自然站定延续记 C3=4。
+- **遮挡条是否被新衣料覆盖是最大分差项**：提示词明确要求覆盖，实际 02/05/06/07 干净覆盖（92/93/93/92 通过），01/03/04 仍全程保留原深灰矩形（80/81/81 有条件通过：D1 3–4 / D2 1 / B2 3）。覆盖失败的若要重做，建议先预处理把原条抹平再生成，避免原样重试再留条。
+- 收尾：等 `qc-report.html` 刷到 N 条 → `validate_results.py` N tasks 0/0 → `kill $(cat watchdog_pid.txt)` 后 `ps` 复核 0 进程；空草稿统一 `废弃-<id>-cN`，成片节点 `视频NN`。
+
 ## 4. 常见问题与注意事项（速查）
 
 | 现象 | 原因 | 解决 |
@@ -228,6 +238,12 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 | 前段成片 metrics `duration_ok=false`、timeline `covered_frac=0`、jumps 乱 | `run_qc` 的 target_duration 仍按整片 ceil；遮挡参考与原片相关度低 | 写 `qc_results` 时 `duration_target` 用前段整数秒；用 0.1s 原片前段↔成片 paired 抽帧逐拍核对（§3.6） |
 | 底栏折叠报「底栏未找到全能参锚点」/续跑报 compose 校验失败 | 底栏折叠成「1个、全」；compose 残留 | OCR 找含「全」的底栏项点其右缘展开后重试；确认 compose 已打开时用 `submit_task.py --node-id <nid> --resume-loose` 续跑 |
 | 提示词芯片反复插不上、填词校验不一致 | GUI 时序 flake | 仅在确认 compose 已打开（底栏 OCR 有「全能参考」/节点已选中）时，可用 /tmp 临时胶水脚本填词并 finalize 提交；**前提不满足绝不能跑**（cmd+a/backspace 可能删掉节点） |
+| 提示词含 `\n\n` 空行，提交后 CLI `prompt` 比预期短/段落粘连 | 网页编辑器折叠连续空行 | 预生成归一化 `prompt_web.txt`（只留单 `\n`），tasks 的 `prompt_txt` 指向它；源 TXT 不改 |
+| 校验 got 比 exp 少 1 字，差异在 `。\n@视频1` | 文本段末尾换行被紧随的芯片吃掉 | 芯片前不留换行：改 `节奏。@视频1` |
+| `@视频1` 芯片插不上（`[视频1] no popup header` / `ref failed at part 1`）或旧逻辑匹配不到 conf 0.3 候选 | 新画布弹层「视频1」TextOCR conf≈0.3、弹层偶发不出现 | `insert_mention` 已加 loose 匹配 + header 偏移兜底；仍失败用串行 loop `MAX_ATTEMPTS=3`、失败节点改名 `废弃-<id>-cN` 重试 |
+| 单条生成超 30 分钟仍未出片 | 排队/模型波动（07 实测 34 分钟成功） | 先 `node ls` 确认仍 `running` 再等；不要提前判失败或重提 |
+| 新画布 `node ls` 一堆空节点 `废弃-xx-cN` | 每次 GUI 失败都会新建节点 | 空草稿统一 `废弃-<id>-cN`（避开 TOAST_KEYS），成片 `视频NN`；不影响 0 积分 |
+| 同源多套换装自动 timeline 全失效（corr≈0、jumps 全误报） | 外观全变导致 2fps 灰度相关失效 | 用 `scripts/qc_pairs.py` 出 0.4s 同刻 paired 网格 + 0.1s 密集边界逐拍目检 |
 
 更多 GUI 细节（OCR 裁剪放大、坐标换算、按键码、弹窗偏移等）见 `references/gui-playbook.md`；评分标准见 `references/qc-rubric.md`。
 持续维护：遇到新卡点先解决，再把「现象/原因/解决」补进上表与 gui-playbook。
@@ -238,5 +254,5 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 2. `qc-report.html` 已刷新且行数 = 任务总数，逐条核对评分/结论档位（`grep -c "<tr"` 与逐行检查 17/19 这类重做条目确为最新一轮）。
 3. 每个「已生成」任务目录的 `video-<ID>-output.mp4` 均存在且大小正常、sha256 与 `qc_results` 一致；`生成失败` 任务无成片属预期（`qc_results/<id>.json` 里 `status=生成失败`、`recommendation=待用户决策`）。
 4. 无残留后台进程：`ps aux | grep -E "watchdog.py|submit_task.py|run_batch.py"` 结果为空；后台 waiter/等待脚本也全部退出；确认报告已刷新后再停 watchdog。
-5. 画布统一命名：最终成片节点 `视频NN`、历史节点 `旧版<ID>-...-废弃` / `旧版<ID>-废弃1`、空草稿 `草稿XX-废弃`；`node ls` 复核且无 `running` 节点。
+5. 画布统一命名：最终成片节点 `视频NN`、历史节点 `旧版<ID>-...-废弃` / `旧版<ID>-废弃1`、空草稿 `草稿XX-废弃` / 新画布 `废弃-<ID>-cN`（均不含 TOAST_KEYS）；`node ls` 复核且无 `running` 节点。
 6. 归档可回溯：`<results-dir>_archive/`、`<qc-dir>_archive/`、`<results-dir>_archive/videos/` 保留每轮重做的旧记录与旧成片；工作区是否有未提交的脚本修复（不擅自 commit，报告给用户）。
