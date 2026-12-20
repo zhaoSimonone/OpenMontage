@@ -119,6 +119,10 @@ Python 封装：`scripts/gui/drive.py`（下文 `G.xxx`）。
 | 38 | 底栏折叠/续跑报「底栏未找到全能参锚点」或 compose 校验失败 | 底栏折叠成「1个、全」；面板残留 | OCR 找含「全」的底栏项点其右缘（+16pt）展开；确认 compose 已打开后用 `submit_task.py --node-id <nid> --resume-loose` 续跑 |
 | 39 | 提示词芯片插不上/校验不一致反复重试 | GUI 时序 flake | 确认 compose 已打开（底栏 OCR 有「全能参考」/节点已选中）后可用 /tmp 胶水脚本填词+提交；前提不满足绝不能跑（cmd+a/backspace 可能删掉节点） |
 | 40 | 预处理重编码后帧数/时间戳漂移 | ffmpeg 默认 fps/vsync 重采样 | 包装脚本在输出前注入 `-fps_mode passthrough` 后传给 `cover_export.py --ffmpeg`；切前段按 `analyze.py` 的 `post_start_frame` 精确取帧数 |
+| 41 | 旧失败节点改名带「失败」后，上传视频被误报「上传 视频1 被网页拒绝: …失败…」 | `read_toast` 的 OCR 区覆盖画布顶部，把可见节点标题里的「失败」等词当成 toast；`TOAST_KEYS` 含 失败/错误/审核/上限/重试/消耗/不支持… | 失败/作废节点标题一律用「作废」「废弃」等不含 TOAST_KEYS 的词（`NN-整片20115作废`、`NN-前段20115作废`）；改名后重新提交即正常 |
+| 42 | 同一任务二次 failed 时 watchdog 不再打印 `FAILED …` | `failed_seen` 按任务 id 去重，同 id 只提示第一次（如 06 整片失败后再前段失败无日志） | 前段/重做重新提交后自行用 `node show` 或 `<results-dir>/<id>.json` 的 nodeId 查状态；别只等 watchdog 日志 |
+| 43 | 前段提交连续 GUI 假失败（a1 点时长未出弹窗；a2/a3 `@视频1 芯片插入失败 part1/part5`） | 弹窗时机 + 芯片 OCR flake，约 2/3 概率首次不中 | 串行 loop 设 `MAX_ATTEMPTS=3`，每次失败把新建节点改名 `废弃-<id>-pre<k>` 再重试；需人工兜底时复用 `finish_11.py` 式 salvage 脚本（参数 TID/NID：OCR loose 匹配「视频/图片」+尾号、弹层 header 偏移兜底 `图片1(+10,+40)`/`视频1(0,+88)`），填词校验通过后再 `S.submit(NID, duration)` 并写结果 json |
+| 44 | 前段成片 metrics `duration_ok=false`、timeline `covered_frac=0`、jumps 一堆 | `run_qc` 的 target_duration 仍按整片 ceil（如 11 前段 5.088s vs 10）；遮挡参考与原片差异大导致 2fps 灰度相关全误配 | 写 `qc_results` 时 `duration_target` 用前段目标整数秒；用 0.1s「原片前段↔成片」paired 抽帧逐拍核对（11 前段：0–1.3s 同步、1.4s 抬手早 0.15s、1.6–2.7s 手势简化、4.1–4.8s 未闭眼低头） |
 
 ## 7. 质检目视核对命令（0.25s dense 网格 / 边界帧）
 
