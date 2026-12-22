@@ -92,6 +92,19 @@ def log(msg):
     print(f"[submit] {msg}", flush=True)
 
 
+def dismiss_survey(sh=None):
+    """关闭即梦画布偶发的「推荐给朋友/同事」NPS 问卷弹窗（会遮住底栏画幅/时长控件）。"""
+    sh = sh or G.screenshot()
+    hit = next((i for i in G.ocr(sh)
+                if "推荐给朋友" in i["text"] or "有多大可能" in i["text"]), None)
+    if hit is None:
+        return False
+    G.click(hit["cx"] + hit["w"] / 2 + 60, hit["cy"])
+    time.sleep(0.9)
+    log("dismissed NPS survey popup")
+    return True
+
+
 def ensure_fg():
     """GUI 按全屏坐标操作：确认 Chrome 在前台且当前标签=目标画布、无系统弹窗遮挡；否则 fail-fast。
 
@@ -107,6 +120,7 @@ def ensure_fg():
     if PID not in (url or ""):
         raise Fail(f"Chrome 当前标签不是目标画布（URL={url!r}，期望包含 projectId={PID}）："
                    f"请切到对应画布标签，或检查 DREAMINA_PROJECT_ID 是否正确")
+    dismiss_survey()
     blockers = G.detect_blocker_dialog()
     if blockers:
         raise Fail("检测到系统弹窗遮挡浏览器：" + "；".join(i["text"] for i in blockers[:3])
@@ -687,6 +701,77 @@ def set_duration(nid, target):
     raise Fail(f"时长设置失败: want {target}s")
 
 
+def _ratio_click_point(sh):
+    """底栏里定位「9:16 / 16:9」画面比例文字的点击点（以积分畅用为锚点向左裁剪 OCR）。"""
+    items = G.bar_ocr(sh)
+    anchor = next((i for i in items if "积分畅用" in i["text"]), None)
+    if anchor is None:
+        anchor = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+    if anchor is None:
+        return None
+    crops = G.ocr_region(sh, anchor["cx"] - 380, anchor["cy"] - 20,
+                         anchor["cx"] - 180, anchor["cy"] + 20, upscale=4)
+    hit = next((i for i in crops if re.search(r"\d+\s*[:：]\s*\d+", i["text"])), None)
+    if hit is None:
+        return (anchor["cx"] - 300, anchor["cy"])
+    return (hit["cx"] - hit["w"] * 0.30, hit["cy"])
+
+
+def _digits(s):
+    return re.sub(r"\D", "", s or "")
+
+
+def set_ratio(nid, target):
+    """设置底栏画面比例（9:16 / 16:9 等）。通过「画面比例」弹窗网格选项点选，并用 CLI 校验。"""
+    n = node_show(nid)
+    cur = (n or {}).get("generation", {}).get("ratio")
+    if cur == target:
+        log(f"ratio already {target}")
+        return
+    order = ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
+    want = _digits(target)
+    for attempt in range(4):
+        sh = G.screenshot()
+        if dismiss_survey(sh):
+            time.sleep(0.5)
+            sh = G.screenshot()
+        pt = _ratio_click_point(sh)
+        if not pt:
+            time.sleep(1.0)
+            continue
+        G.click(*pt)
+        time.sleep(1.1)
+        sh = G.screenshot()
+        items = G.ocr(sh)
+        title = next((i for i in items if "画面比例" in i["text"]), None)
+        if not title:
+            # 弹窗未出现（可能点偏 / 底栏刷新中）；按 Esc 避免残留，稍后重试
+            G.key("escape")
+            time.sleep(0.6)
+            continue
+        row_y = title["cy"] + 59
+        cands = [i for i in items
+                 if _digits(i["text"]) == want and abs(i["cy"] - row_y) < 26]
+        if cands:
+            pick = cands[0]
+            G.click(pick["cx"], pick["cy"])
+        else:
+            idx = order.index(target) if target in order else None
+            if idx is None:
+                G.key("escape")
+                raise Fail(f"未知画幅 {target}")
+            G.click(title["cx"] + idx * 48, row_y)
+        time.sleep(1.2)
+        got = (node_show(nid) or {}).get("generation", {}).get("ratio")
+        if got == target:
+            log(f"ratio set to {got}")
+            return
+        if any("画面比例" in i["text"] for i in G.ocr(G.screenshot())):
+            G.key("escape")
+            time.sleep(0.5)
+    raise Fail(f"画幅设置失败: want {target}")
+
+
 def click_editor_placeholder():
     items = G.snap_ocr()
     hits = [i for i in items if ("参考内容" in i["text"]) or ("上传最多" in i["text"]) or ("输入文字" in i["text"])]
@@ -829,7 +914,7 @@ def wait_canvas_idle(exclude, timeout=7200):
     return False
 
 
-def submit(nid, target, timeout=20):
+def submit(nid, target, ratio="9:16", timeout=20):
     n = node_show(nid)
     gen = (n or {}).get("generation", {})
     problems = []
@@ -837,8 +922,8 @@ def submit(nid, target, timeout=20):
         problems.append(f"duration={gen.get('durationSeconds')} want={target}")
     if gen.get("model") != "seedance_2.0_fast_vip":
         problems.append(f"model={gen.get('model')}")
-    if gen.get("ratio") != "9:16" or gen.get("resolution") != "720p" or gen.get("outputCount") != 1:
-        problems.append(f"spec={gen.get('ratio')}/{gen.get('resolution')}/{gen.get('outputCount')}")
+    if gen.get("ratio") != ratio or gen.get("resolution") != "720p" or gen.get("outputCount") != 1:
+        problems.append(f"spec={gen.get('ratio')}/{gen.get('resolution')}/{gen.get('outputCount')} wantRatio={ratio}")
     if problems:
         raise Fail("提交前参数校验失败: " + "; ".join(problems))
 
@@ -939,6 +1024,7 @@ def main():
     ap.add_argument("--video", required=True)
     ap.add_argument("--title", required=True)
     ap.add_argument("--duration", type=int, required=True)
+    ap.add_argument("--ratio", default="9:16", help="画面比例 9:16（默认）或 16:9 等")
     ap.add_argument("--slug", default=None)
     ap.add_argument("--node-id", default=None, help="复用已存在的空草稿节点")
     ap.add_argument("--resume-loose", action="store_true",
@@ -965,6 +1051,7 @@ def main():
             log("refs already uploaded")
         else:
             refs = upload_refs(nid, a.image, a.video, slug, existing)
+        set_ratio(nid, a.ratio)
         set_duration(nid, a.duration)
     else:
         item = create_node()
@@ -974,6 +1061,7 @@ def main():
         if not compose_open():
             ensure_compose_open(nid, item.get("title"))
         refs = upload_refs(nid, a.image, a.video, slug)
+        set_ratio(nid, a.ratio)
         set_duration(nid, a.duration)
 
     # 先在仍在的 compose 里填好提示词（内容可唯一校验归属），最后再改名并按已知位置重开 compose 提交；
@@ -992,7 +1080,7 @@ def main():
                 log("warn: 改名未完成，继续以当前标题提交")
             else:
                 log("title already target")
-    sub = submit(nid, a.duration)
+    sub = submit(nid, a.duration, a.ratio)
     out = {"title": a.title, "nodeId": nid, "duration": a.duration, "dir": a.dir, **sub}
     print("RESULT " + json.dumps(out, ensure_ascii=False), flush=True)
 

@@ -193,6 +193,25 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 - **遮挡条是否被新衣料覆盖是最大分差项**：提示词明确要求覆盖，实际 02/05/06/07 干净覆盖（92/93/93/92 通过），01/03/04 仍全程保留原深灰矩形（80/81/81 有条件通过：D1 3–4 / D2 1 / B2 3）。覆盖失败的若要重做，建议先预处理把原条抹平再生成，避免原样重试再留条。
 - 收尾：等 `qc-report.html` 刷到 N 条 → `validate_results.py` N tasks 0/0 → `kill $(cat watchdog_pid.txt)` 后 `ps` 复核 0 进程；空草稿统一 `废弃-<id>-cN`，成片节点 `视频NN`。
 
+### 3.8 1220 第一批（19 条：20114/20115 重试 + 分段前段 + 遮挡版 + 08 返工）
+
+- **提交前确认 Chrome 活动标签**：若活动标签不是目标画布（如 qwenwork 下载页、其它画布），`submit_task` 会报「Chrome 当前标签不是目标画布（URL=…）」，串行 loop 的 3 次尝试会在十几秒内全部烧完。处理：AppleScript 列所有窗口/tab，取 URL 含 projectId 的 tab 设 `active tab index of window 1`，再启动 loop。本次画布在第 1 窗口第 16 标签。
+- **改写提示词不要堆负向约束（08 redo5 教训）**：在基线 prompt 上加大量「不得/绝不/不得回退」并拉长到 1052 字后，模型只去除了遮挡块、完全忽略换脸换发（蓝发 0%，致命封顶 59）。revert 到基线 `prompt_web.txt` + 仅少量正向补充（「切后整段直到片尾都保持同一蓝发参考脸妆与蓝色层次短发」「从第0帧起完整移除、全程不残留灰色矩形」）后切前恢复蓝发且遮挡从第 0 帧起完全清除。改提示词：先备份 tasks json → 写 `prompt_web_redoN.txt`（源 TXT 不改）→ `plan_prompt.py --json` 检查 refs 顺序不变、且 chip 前文本段不以 `\n` 结尾 → 把 tasks json 的 prompt_txt 指向新文件（注意 `loop_b1.py` 固定读原 tasks json，不读 redo 生成的 tasks json）。
+- **分段换装遮挡任务必须分段验替换率**：08 切后段（绿发+白帽兜）连续 3 轮未替换。整片 blue 像素占比会被切前 74% 拉高掩盖问题；必须逐帧统计切前/切后的 red/green/blue 占比，直接看切后 frames 是否 0% blue，并结合 0.5s 同刻 paired 抽帧确认。外观全变时自动 timeline 失效（mean_corr 0.35–0.62、good_frac≈0、jumps 噪声），结论写清「自动映射失效、以 paired 目检为准」。
+- **遮挡残留与切点要按帧量化**：`ffmpeg -fps_mode passthrough` 解全帧（不加会重复帧：241 帧→601 帧），在遮挡块内部统计逐帧 flat 比例/bbox/RGB/std，定位消失帧；切点用 `ffprobe best_effort_timestamp_time` 精确到帧（2fps metrics 会把 0.08–0.15s 偏差取整成 8.4 vs 8.433）。本批实测残留占比→分数刻度：0–1.22s(14%) 后消失→90；底条 0–8.33s(83%)→83；深灰面板 0–8.43s(76%)→84；整块 0–7.80s(71%)→78；切后 26–27% 整段未替换→73–75（有条件通过）；全片 0% 蓝发→59（致命 1，重新生成）。
+- **redo 注意**：`prep_redo.py --rename-old` 需 `export DREAMINA_PROJECT_ID=<PID>`，否则只打印 warn 并跳过改名；归档后 watchdog 报告暂时 N-1 属正常；每轮重做把旧评分先写好归档（致命轮 59 分分项和必须=59）。对强特征后段连续 2 轮仍不替换的条目，停止自动追加轮次并向用户汇报，让用户在「接受有条件通过/仅前段/继续重做」间定。
+
+### 3.9 1221 第一批（10 条：16:9 画幅 + 20114 静音重试 + 分阶段蓝发锁定 redo1 + 浮层清理）
+
+- **画幅必须支持 16:9（横屏）**：`submit_task.py` 原把 `gen.ratio` 写死 `"9:16"`，已加 `--ratio` 参数与 `set_ratio()`：在底栏「9:16・720P」文字上点开「画面比例」弹窗（弹窗标题 OCR「画面比例」，选项行在标题下约 59pt，选项依次为 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16），点目标比例后用 CLI `node show` 校验 `generation.ratio`，不符则 Esc 重试（最多 4 轮）。底栏锚点用「积分畅用」向左裁剪 OCR（`anchor.cx-380 ~ anchor.cx-180`，upscale 4）定位比例文字；比例文字常被读成「9.16・720p」，用 `re.search(r"\d+[:：]\s*\d+")` 匹配后点文字左侧 30% 处。
+- **即梦会弹 NPS 问卷遮住底栏**：弹窗文案「你有多大可能会把即梦画布推荐给朋友或同事？」盖住底栏 → 画幅/时长控件点不到（本批 04 首次即因此 FAIL「画幅设置失败: want 16:9」）。`submit_task.dismiss_survey()` OCR 到该文案后点其右端 X 关闭，已在 `ensure_fg()` 与 `set_ratio()` 每轮调用。
+- **16:9 走拍素材容易 20114**：04、05（1280×720 走拍）首轮均 `errorCode=20114`（运行 46–47 分钟后失败），而 9:16 素材正常。按 §3.5 用去音轨静音参考重试一次即成功（`ffmpeg -an -c:v copy` 不重编码，帧数/时长不变）。带音轨先跑、失败再静音重试最省时。
+- **分阶段变装要逐阶段点名锁蓝发**：03 原轮 4 套造型里 3.1–4.8s 与 6.5–8.133s 两整段回退原棕发（未替换 3.30s ≈ 40.6% ≥ 1/3 → 致命 1 封顶 59）。redo1 只加正向细节（「三个换装切点之后都立即保持标准蓝色头发与同一参考脸妆」「白衬衫阶段蓝灰眼、红晕、泪痣与两件紫饰齐全」），不堆负向句 → 全片 4 阶段蓝色占比 0.039–0.060 连续，94 分通过。**结论：改写要针对「哪一段没换」逐段点名，而不是笼统加「绝不回退」。**
+- **提示词 chip 前换行**：本批 10 条原始 prompt 都在第 1 段末尾带「。\n@视频1」，网页编辑器吃掉换行后总长多 1 位 → 必须先生成归一化副本 `prompt_web.txt`（去掉紧邻 chip 前的换行）再提交，并用 `plan_prompt.py` 校验 refs 顺序（视频1/图片1/视频1/图片1）与无行尾换行。
+- **GUI 准备阶段 flake 偏多**：本批出现 `@图片1` 芯片插入失败、时长弹窗未弹出、画幅弹窗 OCR 抖动等 6 次；串行 loop `MAX_ATTEMPTS=3` + 失败节点改名 `废弃-<id>-cN` 可全部自动恢复。画布缩放掉到 25% 时底栏 OCR 失灵（`底栏未找到全能参锚点`），`_ensure_zoom_50()` 把缩放调到 50% 即可。
+- **队列插队技巧**：要把 redo / 静音重试插到当前等待中的 submit 之前时，等当前草稿打印 `waiting for running task(s)` 后 kill 串行 loop 与其子 `submit_task`，改名遗留草稿节点，再按新顺序重启 loop；否则两个 submit_task 会同时抢并发名额。
+- 收尾：`make_report.py` 刷到 10 条 → `validate_results.py` 10 tasks 0/0 → kill watchdog/stuck_killer → 复核进程为 0。
+
 ## 4. 常见问题与注意事项（速查）
 
 | 现象 | 原因 | 解决 |
@@ -222,6 +241,10 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 | 废弃草稿与成片节点标题混乱（视频 1/视频 4/视频 5 之类） | 新建节点初始标题不可控、OCR 改名偶发失败 | `dreamina-canvas node edit video --node-id <nid> --project-id $PID --title "视频NN" --format json` 只改标题不触发生成；废弃草稿统一 `草稿XX-废弃`，成片节点统一 `视频NN`，改完 `node ls` 复核 |
 | 换装/分阶段任务缺阶段细节（如 07 女仆头饰在原片 5.4s 出现、成片到 7.34s 才出现） | 2fps 抽样与接触表只覆盖整秒附近，5.4s 这种阶段起点容易漏看 | 质检时对阶段边界（如 5.4s / 7.367s）额外抽 ±0.3s 逐帧对比原片与成片；蓝发占比后段明显下降时核查是否换装后发长/发量变化 |
 | 提交连续报「新建节点失败：CLI 未出现新节点」/「find_plus 未定位到 + 按钮」/「未找到上传参考内容菜单」 | **前台不是 Chrome 目标画布**（用户切到别的 app，或 macOS 权限弹窗挡住）；全屏坐标点击落到别的窗口 | `ensure_fg()` 已内置于 `submit_task.py`（activate Chrome + 校验前台应用 + 校验标签 URL 含 projectId + OCR 检测系统弹窗）；遇到此类报错先看 `screencapture -x` 截屏确认前台/弹窗，别盲目重试 |
+| 报「Chrome 当前标签不是目标画布（URL=其它网站）」且 loop 3 次瞬间 GAVEUP | Chrome 当前活动标签被切到别的页面（下载页/其它画布） | AppleScript 列出所有 tab → `set active tab index of window 1 to N` 切回含 projectId 的画布标签 → 再启 loop；启动前先确认活动 URL |
+| redo 后旧节点没改名，日志出现 `warn: 未设置 DREAMINA_PROJECT_ID，跳过改名` | `prep_redo.py --rename-old` 依赖环境变量 | 先 `export DREAMINA_PROJECT_ID=<PID>` 再跑 prep_redo，或事后手动 `node edit video --title "旧版08-redoN-废弃"` |
+| 强化改写提示词后模型反而完全不换脸/不染发（蓝发 0%，封顶 59） | 负向约束堆叠/提示词过长导致模型只执行清理而忽略角色替换 | 回退到基线提示词 + 少量正向补充后重试；`plan_prompt.py` 检查 refs 顺序与行尾换行；不要在同一轮里既改结构又堆负向句 |
+| 变装后段整段仍是原发色/原人物但整片 blue 均值看起来不低 | 整片占比被切前蓝发段掩盖（如切后 26% 未替换但整片蓝发 74%） | QC 分切前/切后逐帧统计 red/green/blue 占比；切后 blue≈0 即判整段未替换，按 §5.2 量级评分（<1/3 不致命重扣，≥1/3 致命 1 封顶 59） |
 | 屏幕上弹「允许“Google Chrome”查找本地网络中的设备?」 | macOS 首次触发 Chrome 本地网络权限询问，会盖住画布并吃掉所有点击（1219 曾导致 11:10 提交失败） | 点「不允许」即可（OCR 找「不允许」按钮中心点击，或人工点），无需授权；之后 `osascript -e 'tell application "Google Chrome" to activate'` 把画布切回前台 |
 | 重做时 `run_batch.py` 打印 `skip <id>: already submitted` 立即 `ALL DONE` | `<results-dir>/<id>.json` 仍存在 | 先 `prep_redo.py` 归档旧提交记录/评分/qc/成片再跑 |
 | 重做后看门狗不下载新片 / 成片还是旧的那条 | 旧 `video-<id>-output.mp4` 存在时 `collect_outputs` 不覆盖；旧 `qc/<id>/metrics.json` 存在时 watchdog 不重跑 QC | `prep_redo.py` 会同时归档旧成片和旧 qc 目录（见 §3.5） |
@@ -234,6 +257,10 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 | 遮了字幕仍 20115，加遮衣服还是 20115 | 拦截与字幕/衣服无关，疑与整片素材/IP 有关 | 不用遮挡绕审核（大面积遮挡还有灰块残留/面板风险）；两次失败节点改名留档、暂停重试等用户决策 |
 | 整片 20115 无法通过，但源片有变装硬切 | 整片被版权/审核拦 | 走 §3.6 分段：只提交变装前段（静音+遮挡+前段专用提示词+节拍句），二批 03/06 91/93、三批 11 前段 88 通过；三批 06 前段仍 20115 → 停止重试记待决策 |
 | 旧失败节点改名带「失败」后，提交时报「上传 视频1 被网页拒绝: …失败…」 | `read_toast` 顶部 OCR 命中画布上可见的其它节点标题里的「失败」等 TOAST_KEYS 词 | 失败/作废节点标题一律避开 TOAST_KEYS（最多同时/稍后/重试/积分不足/敏感/违规/失败/错误/审核/上限/请求/消耗/不支持/超限），用「作废/废弃」；改名后重新提交即好 |
+| 成片需要横屏 16:9（横屏素材） | `submit_task.py` 原把 `gen.ratio` 写死 `"9:16"`，底栏没有切画幅的代码 | 用 `--ratio 16:9`：底栏「9:16・720P」点开「画面比例」弹窗 → 点目标比例 → CLI 校验 `generation.ratio`（见 §3.9） |
+| 底栏找不到「全能参考」/画幅与时长点不动 | 即梦弹 NPS 问卷「你有多大可能会把即梦画布推荐给朋友或同事？」遮住底栏 | OCR 该文案后点右侧 X 关闭；`dismiss_survey()` 已内置在 `ensure_fg()`/`set_ratio()` |
+| 16:9 走拍成片整片 20114（运行 45 分钟+ 后失败） | 平台音频版权校验对走拍 BGM 敏感 | 按 §3.5 用去音轨静音参考（`-an -c:v copy`）重试一次，本批 04/05 一次通过 |
+| 变装只有某几段没换脸换发，其余段正常 | 提示词没有逐阶段点名该段的发色/发饰 | redo 时对「没换的那一段」写正向细节（切点后立即保持标准蓝＋同一参考脸妆），不要堆负向句（03 redo1：59 → 94） |
 | 同一任务第二次 failed，watchdog 日志没有新的 `FAILED` 行 | `failed_seen` 按任务 id 去重，同一 id 只提示首次 | 前段/重做重新提交后自己用 `node show` 或 `<results-dir>/<id>.json` 的 nodeId 查状态，不要只等 watchdog 日志 |
 | 前段成片 metrics `duration_ok=false`、timeline `covered_frac=0`、jumps 乱 | `run_qc` 的 target_duration 仍按整片 ceil；遮挡参考与原片相关度低 | 写 `qc_results` 时 `duration_target` 用前段整数秒；用 0.1s 原片前段↔成片 paired 抽帧逐拍核对（§3.6） |
 | 底栏折叠报「底栏未找到全能参锚点」/续跑报 compose 校验失败 | 底栏折叠成「1个、全」；compose 残留 | OCR 找含「全」的底栏项点其右缘展开后重试；确认 compose 已打开时用 `submit_task.py --node-id <nid> --resume-loose` 续跑 |

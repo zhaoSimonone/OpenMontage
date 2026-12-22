@@ -48,7 +48,7 @@ def main():
     out = os.path.join(tdir, t.get("output") or f"video-{a.id}-output.mp4")
     if not os.path.exists(out):
         sys.exit(f"missing output: {out}")
-    src_dur = float((t.get("src") or {}).get("format_duration") or 999)
+    src_dur = float((t.get("src") or {}).get("video_duration") or (t.get("src") or {}).get("format_duration") or 999)
     src_max = max(0.0, src_dur - 0.03)
 
     work = os.path.join(a.out_dir, a.id, "pairs_" + a.name)
