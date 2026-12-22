@@ -211,6 +211,23 @@ Rules learned while building the look:
 - For a static subject, `--region 0,0,WIDTH,HEIGHT --offset 0,DY` locks the centre exactly, which is more stable than tracking a low-texture hip patch. Recompute `DY` for a different frame height: the reference used `centre_y − HEIGHT/2 = 995 − 640 = 355`.
 - `--holy-size auto` derives `rx = 0.60 × width`, `ry = 0.185 × height`. When the user asks for a smaller patch, lower `--glow-scale` (or `--holy-size`) rather than re-enabling the zone blur; that only adds a second, differently shaped blur.
 
+## Tall centre-only vertical strip
+
+Recorded on three 1016×1806 / 30 fps clips where the user rejected the wide/compact presets as 范围太大 and then marked the lower cleavage with a red circle (要遮住下面). The accepted effect covers frames 155–248 (94 frames) only:
+
+- Light: one ellipse centred at the tracked box centre shifted down by `--down 18`, with `rx = 65` and `ry = box_h/2 + 18`, strength 0.93, Gaussian blur sigma 13. It must reach the box bottom; stopping at the box centre left the lower part exposed.
+- Decal: fixed 78×64 half-axes, opacity 0.96, no vertical offset; same pink `너무 귀여워` layer as the built-in Korean look.
+- Controls: `tall_korean_censor.py --track-file ... --first-frame 155 --last-frame 249`.
+
+Why the built-in presets failed here:
+
+- Wide/compact lights are horizontal hip-band shapes; compact leaves the lower centre of a narrow box uncovered.
+- Shrinking `--holy-size` shrinks `ry`, and the built-in decal box is sized from `ry`, so the text becomes too small; keeping `ry` large enough for the text widens the light past the requested centre strip.
+- `build_korean_holy_light`/`apply_korean_holy_light` also applies a centre dip (`alpha *= 1 - 0.32 * exp(-((xx-cx)/(rx*0.16))**2)`), which leaves the middle of a narrow strip too translucent. The tall script uses a single ellipse without this dip and keeps the decal at its own fixed opacity.
+- Composite the glow and the decal independently against the full frame. Slicing the decal with the glow region's offsets throws a broadcast error as soon as the decal canvas extends outside the glow canvas.
+
+Verification: output kept 282/283 frames, 30 fps, 1016×1806, start_time 0.1 and the decoded audio MD5 of the input; outside the interval MAD was 0.88 at f154 and 0.3 at f249. Re-running the generalized script on the 282-frame clip reproduced the delivered SHA-256 exactly.
+
 ## Worked example: two misaligned boxes on a moving subject
 
 720×1280 / 24 fps clip, 217 frames, blue-haired elf costume. A screenshot with two red boxes mapped back with a partial affine (scale 3.404, 156 inliers, four picture corners landing on the frame bounds) to `(163,869)–(330,1029)` and `(405,971)–(517,1097)`. The right box is 85 px lower and 30% smaller than the left, so the compact preset — which puts both lobes at the same height — left the right box almost untouched even after `--glow-scale 0.62`.

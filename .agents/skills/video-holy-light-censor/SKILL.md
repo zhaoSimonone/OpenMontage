@@ -137,6 +137,20 @@ The korean look owns its own light-shaped Gaussian blur and whitening. It theref
 
 **Font.** Lettering needs a Korean handwriting face, resolved from `NanumScript.ttc` (macOS asset font, face index 1) with `AppleSDGothicNeo.ttc` as the last candidate. If no candidate exists and text is non-empty, the script fails with an explicit error instead of silently dropping the lettering. Pass `--sticker-text ""` for symbols only when no Korean font is available.
 
+**Tall narrow centre-only strip.** For requests to cover only the centre vertical strip down to its lower edge (`只遮正中间`, `要遮住下面`), the built-in presets are the wrong shape: the wide/compact lights span the hip band, and shrinking `--holy-size` also shrinks `--ry`, which resizes the built-in lettering. Use `scripts/tall_korean_censor.py` instead. It draws a single tall ellipse from each tracked box (`ry = h/2 + --down`, centre shifted down by `--down`) and composites a **fixed-size** Hangul decal centred on the same point, so the cover stays narrow while reaching the bottom. It keeps the original frames outside `[first, last)`, encodes once, copies audio and verifies frames/fps/size/start_time/audio MD5.
+
+```bash
+python3 scripts/tall_korean_censor.py \
+  --input /path/to/input.mp4 --output /path/to/output_粉色韩文圣光.mp4 \
+  --track-file /path/to/track.json \
+  --first-frame 155 --last-frame 249 \
+  --glow-rx 65 --glow-strength 0.93 --glow-sigma 13 --down 18 \
+  --decal-size 78,64 --sticker-text "너무 귀여워" \
+  --ffmpeg /path/to/ffmpeg --ffprobe /path/to/ffprobe
+```
+
+`track.json` uses the batch track format — rows `[frame, x, y, w, h]`, one per frame in `[first, last)`. The glow keeps a single ellipse with no centre dip, so strength 0.93 actually covers the middle; the decal opacity is independent (`--decal-opacity`, default 0.96). Check the reference values in [references/tuning.md](references/tuning.md) before changing `--glow-rx` or `--down`.
+
 **Verification.** Same frame count, fps, dimensions and audio as the source. On the reference 720×1280 / 30 fps clip, the two marked hip ROIs dropped from std 60.7 to 24.7, while the upper body (y < 700) stayed at 0.88 mean absolute difference and frames outside the interval at 0.77. Check that the black skirt between the lobes is still visible — that is the point of the compact look — and that no skin triangle survives at the lobe rims.
 
 **Misaligned target boxes.** The compact preset assumes two lobes at roughly the same height. When the user's two red boxes differ in height or size, map them to source pixels with a homography and pass their centres and radii through `--holy-lobes` instead. Each `dx,dy,rx,ry` is relative to the light centre: `dx,dy` is the lobe centre offset in source pixels, `rx,ry` its half-axes. The canvas grows to fit the lobes, and the look adds an elliptical falloff, a 15 px feather and a light-shaped blur, so the two patches read as soft glow rather than white cards.
