@@ -63,8 +63,49 @@ def fingerprint(job, jdir):
         track = entry.get("args", {}).get("track_file")
         if track:
             files.add(track)
+    ov = spec.get("overlay")
+    if isinstance(ov, dict) and ov.get("file"):
+        files.add(ov["file"])
     hashes = {name: sha256(jdir / name) for name in files}
     return hashlib.sha256(json.dumps([spec, hashes], sort_keys=True).encode()).hexdigest()
+
+
+def fingerprint_ok(job, jdir):
+    if job.get("render_key") == fingerprint(job, jdir):
+        return True
+    folder = Path(job.get("folder") or "")
+    if not job.get("render_key") or not folder.name.startswith("done-"):
+        return False
+    old = folder.with_name(folder.name[len("done-"):])
+    marked, plain = str(folder), str(old)
+
+    def repl(v):
+        if isinstance(v, str):
+            if v == marked or v.startswith(marked + "/"):
+                return plain + v[len(marked):]
+            return v
+        if isinstance(v, list):
+            return [repl(x) for x in v]
+        if isinstance(v, dict):
+            return {repl(k): repl(x) for k, x in v.items()}
+        return v
+
+    spec = job["spec"]
+    files = {s[1] for s in timeline(job, spec)} | {spec["base"]}
+    files.update(spec.get("inputs", []))
+    if spec.get("audio_reference"):
+        files.add(spec["audio_reference"])
+    for entry in spec.get("censor", []):
+        track = entry.get("args", {}).get("track_file")
+        if track:
+            files.add(track)
+    ov = spec.get("overlay")
+    if isinstance(ov, dict) and ov.get("file"):
+        files.add(ov["file"])
+    hashes = {(repl(name) if isinstance(name, str) and name.startswith(marked + "/") else name):
+              sha256(jdir / name) for name in files}
+    key = hashlib.sha256(json.dumps([repl(spec), hashes], sort_keys=True).encode()).hexdigest()
+    return key == job["render_key"]
 
 
 def record(job: dict, step: dict) -> None:
@@ -226,6 +267,25 @@ def render_job(root: Path, job: dict, dry_run: bool, force: bool) -> bool:
             "--out", str(out), "--report", str(report),
             "--crf", str(spec.get("crf", 16)), "--preset", spec.get("preset", "slow"),
         ]
+        if spec.get("allow_short"):
+            cmd += ["--allow-short"]
+        if spec.get("a_max_src") is not None:
+            cmd += ["--a-max-src", str(spec["a_max_src"])]
+        if spec.get("audio_offset") is not None:
+            cmd += ["--audio-offset", str(spec["audio_offset"])]
+        ov = spec.get("overlay")
+        if isinstance(ov, dict) and ov.get("file"):
+            ovf = Path(ov["file"])
+            if not ovf.is_absolute():
+                ovf = jdir / ovf
+            cmd += ["--overlay", str(ovf),
+                    "--overlay-x", str(ov.get("x", 0)),
+                    "--overlay-y", str(ov.get("y", 0)),
+                    "--overlay-from", str(ov.get("from", 0))]
+            if ov.get("canvas"):
+                cmd += ["--overlay-canvas", str(ov["canvas"][0]), str(ov["canvas"][1])]
+            if ov.get("to") is not None:
+                cmd += ["--overlay-to", str(ov["to"])]
         ok = run_step(job, jdir, "splice_plain", cmd, [out, report], dry_run, force)
         current = out
     elif spec.get("recipe") == "segments":

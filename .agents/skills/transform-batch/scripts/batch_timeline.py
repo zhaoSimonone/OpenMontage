@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 from contextlib import closing
 from fractions import Fraction
@@ -23,6 +24,34 @@ def rate(video):
     return fps
 
 
+def face_free_ranges(spec, n):
+    """输出帧区间里，已核实为「原片不露脸」的片段（闭区间）。
+
+    硬规则 10 的补充：前半段只能用生成蓝发素材，唯一例外是原片本身不露脸的片段
+    （例如只有手臂/衣物/道具的脱衣、过场、进度动画）。这类片段保留原片不会泄漏
+    原片人物身份，所以允许留在前半段。必须显式声明区间并留下核实依据，
+    机器只能给警告，最终由人看 QA 图确认。
+    """
+    items = spec.get("original_face_free") or []
+    if not isinstance(items, list):
+        raise ValueError("original_face_free 应为区间数组")
+    ranges = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError(f"original_face_free 条目非法: {item}")
+        first, last, evidence = item.get("first"), item.get("last"), item.get("evidence")
+        if type(first) != int or type(last) != int or first < 0 or last < first or last >= n:
+            raise ValueError(f"original_face_free 区间非法: {item}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("original_face_free 每段都要记录非空的不露脸核实依据")
+        ranges.append((first, last + 1))
+    ranges.sort()
+    for (_, prev_end), (next_start, _) in zip(ranges, ranges[1:]):
+        if next_start < prev_end:
+            raise ValueError("original_face_free 区间互相重叠")
+    return ranges
+
+
 def timeline(job, spec):
     inputs = {item["path"]: item for item in job["inputs"]}
     base = inputs[spec["base"]]
@@ -33,7 +62,26 @@ def timeline(job, spec):
     segments = spec.get("segments")
     if spec["recipe"] == "splice_plain":
         cut = spec["cut_frame"]
-        segments = [dict(spec["front"], count=cut), dict(spec["back"], count=n-cut)]
+        if spec.get("allow_short"):
+            # 前段（生成素材）比原片变装前短：后段原片从 back.start 起填到素材末尾，
+            # 输出变短（不补帧/不定格/不变速）。音轨必须配合 audio_offset 重定时。
+            back = spec["back"]
+            path, start = back["source"], back.get("start", 0)
+            if path not in inputs or type(start) != int or start < 0:
+                raise ValueError("allow_short 的后段来源或起点非法")
+            sv = inputs[path]["probe"]["video"]
+            ratio = rate(sv) / rate(video)
+            avail = sv["frames"] - start
+            if avail <= 0:
+                raise ValueError("allow_short 后段素材为空")
+            back_count = min(n - cut, math.ceil(Fraction(avail) / ratio))
+            segments = [dict(spec["front"], count=cut), dict(back, count=back_count)]
+        else:
+            segments = [dict(spec["front"], count=cut), dict(spec["back"], count=n-cut)]
+    if spec.get("allow_short") and spec["recipe"] != "splice_plain":
+        raise ValueError("allow_short 仅支持 splice_plain 配方")
+    if spec.get("allow_short") and spec.get("audio_offset") is None:
+        raise ValueError("allow_short 成片变短时必须指定 audio_offset，重定时原声音轨")
     if not isinstance(segments, list) or not segments:
         raise ValueError("需要 segments 列出全部输出段和源帧")
     verified = spec.get("verified_generated", {})
@@ -43,6 +91,7 @@ def timeline(job, spec):
         if (path not in inputs or inputs[path]["role"] not in ("derived", "unknown")
                 or not isinstance(evidence, str) or not evidence.strip()):
             raise ValueError("仅可为本任务 derived/unknown 素材记录非空的生成来源核实依据")
+    face_free = face_free_ranges(spec, n)
     spans, used, pos = [], {}, 0
     for seg in segments:
         path, start, count = seg["source"], seg["start"], seg["count"]
@@ -50,8 +99,13 @@ def timeline(job, spec):
             raise ValueError(f"输出 {pos} 处源起点或长度非法")
         source = inputs[path]
         generated = source["role"].startswith("generated") or path in verified
-        if not generated and (pos < (n+1)//2 or path != base["path"]):
-            raise ValueError(f"输出帧 {pos} 来源不合规，前半段只能使用生成素材")
+        if not generated:
+            if path != base["path"]:
+                raise ValueError(f"输出帧 {pos} 来源不合规，非生成素材只能是本任务原片")
+            if pos < (n + 1) // 2 and not any(a <= pos and pos + count <= b for a, b in face_free):
+                raise ValueError(
+                    f"输出帧 {pos} 来源不合规，前半段只能使用生成素材；"
+                    f"原片片段 [{pos}, {pos + count}) 需完整落在已声明的 original_face_free 区间内")
         sv = source["probe"]["video"]
         ratio = rate(sv) / rate(video)
         if "source_count" in seg:
@@ -71,14 +125,36 @@ def timeline(job, spec):
         for lo, hi in (spec.get("exclude_frames") or {}).get(path, []):
             if lo < 0 or hi <= lo or any(lo <= i < hi for i in indices):
                 raise ValueError(f"{path} 禁用区间 [{lo},{hi}) 非法或被选中")
+        if spec.get("a_max_src") is not None and pos == 0:
+            last = indices[-1]
+            if last > spec["a_max_src"]:
+                raise ValueError(f"前段读到源帧 {last}，超过 a_max_src={spec['a_max_src']}")
         seen = used.setdefault(path, set())
         if not seen.isdisjoint(indices) and not str(seg.get("reuse_reason") or "").strip():
             raise ValueError(f"输出 {pos} 回用了已有源帧，需在该段记录 reuse_reason")
         seen.update(indices)
         spans.append((pos, path, indices))
         pos += count
-    if pos != n:
+    if spec.get("allow_short"):
+        if pos >= n:
+            raise ValueError(f"allow_short 但输出帧数 {pos} 未短于原片 {n}")
+    elif pos != n:
         raise ValueError(f"输出帧数 {pos} 与原片 {n} 不同")
+    audio_offset = spec.get("audio_offset")
+    if audio_offset is not None:
+        if isinstance(audio_offset, bool) or not isinstance(audio_offset, (int, float)) or audio_offset < 0:
+            raise ValueError(f"audio_offset 非法: {audio_offset}")
+        ba = base["probe"].get("audio") or {}
+        if not ba.get("duration") or audio_offset >= ba["duration"]:
+            raise ValueError("原片无音轨或 audio_offset 超出音轨时长")
+        if spec["recipe"] == "splice_plain":
+            bseg = segments[1]
+            if bseg["source"] == base["path"]:
+                expect = float(bseg["start"] - spec["cut_frame"]) / float(rate(video))
+                if abs(audio_offset - expect) > 0.02:
+                    raise ValueError(
+                        f"audio_offset={audio_offset} 与变装点错位（应为 {expect:.6f} 秒，"
+                        f"原片帧 {bseg['start']} - 输出切点 {spec['cut_frame']}）")
     return spans
 
 

@@ -34,6 +34,18 @@ def audit(job, v, qa):
     masks = list(spec.get("review_masks") or [])
     for item in spec.get("restore") or []:
         masks.append([item.get("first", 0), item["last"] + 1, *item["region"]])
+    ov = spec.get("overlay")
+    ov_info = None
+    if isinstance(ov, dict) and ov.get("file"):
+        jdir = Path(job["final"]).resolve().parents[1]
+        sprite = cv2.imread(str(jdir / ov["file"]), cv2.IMREAD_UNCHANGED)
+        if sprite is None or sprite.ndim != 3 or sprite.shape[2] != 4:
+            raise ValueError("贴图 PNG 缺失或不是 RGBA")
+        sh, sw = sprite.shape[:2]
+        ox, oy = int(ov.get("x", 0)), int(ov.get("y", 0))
+        of, ot = int(ov.get("from", 0)), int(ov.get("to", n))
+        masks.append([of, ot, ox, oy, sw, sh])
+        ov_info = dict(range=[of, ot], rect=[ox, oy, sw, sh], mad=[])
     for first, end, x, y, rw, rh in masks:
         if not (0 <= first < end <= n and 0 <= x < x+rw <= w and 0 <= y < y+rh <= h):
             raise ValueError("遮挡/贴图核对区域越界")
@@ -51,6 +63,11 @@ def audit(job, v, qa):
                 raise ValueError(f"f{k} 可核对区域过小")
             delta = cv2.absdiff(actual[k], sources[path][idx])
             scores.append(round(float(delta[keep].mean()), 3))
+            if ov_info and ov_info["range"][0] <= k < ov_info["range"][1]:
+                ox, oy, sw, sh = ov_info["rect"]
+                ty0, ty1 = oy*160//h, ((oy+sh)*160+h-1)//h
+                tx0, tx1 = ox*90//w, ((ox+sw)*90+w-1)//w
+                ov_info["mad"].append(round(float(delta[ty0:ty1, tx0:tx1].mean()), 3))
     gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in actual]
     # A frame may be a flash or a planned cut. Flag it for inspection, never auto-approve faces.
     jumps = [i for i in range(1, n) if cv2.absdiff(gray[i], gray[i-1]).mean() > 18]
@@ -61,15 +78,28 @@ def audit(job, v, qa):
             for i, frame in enumerate(gray):
                 if len(detector.detectMultiScale(frame, 1.1, 3, minSize=(47, 47))):
                     close.append(i)
+    # 声明为「原片不露脸」的前半段原片片段：检出的人脸候选必须交人复核。
+    # Haar 误检率高（实测会把裙子/阴影判成人脸），所以只警告不拦截。
+    face_free_alert = []
+    for item in spec.get("original_face_free") or []:
+        hits = [i for i in close if item["first"] <= i <= item["last"]]
+        if hits:
+            face_free_alert.append({"range": [item["first"], item["last"]], "frames": hits})
     qa.mkdir(parents=True, exist_ok=True)
     pages = []
     for i in range(0, n, 60):
         page = qa / f"all_{i:05d}.jpg"
         sheet(list(enumerate(actual[i:i+60], i)), page, cols=10, tile_w=108)
         pages.append(str(page))
+    overlay_stats = None
+    if ov_info is not None:
+        mads = ov_info["mad"]
+        overlay_stats = {**ov_info, "frames": len(mads),
+                         "min_mad": min(mads) if mads else None,
+                         "mean_mad": round(float(np.mean(mads)), 3) if mads else None}
     return dict(mad=scores, suspect=[i for i, m in enumerate(scores) if m > 5],
                 cuts=[p for p, _, _ in spans[1:]], jumps=jumps, close_candidates=close,
-                pages=pages, frames=n)
+                face_free_alert=face_free_alert, pages=pages, frames=n, overlay=overlay_stats)
 
 
 def verify_sticker(item, spec, job, jdir, frames):

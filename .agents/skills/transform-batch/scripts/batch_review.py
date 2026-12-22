@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from om_batch_common import (  # noqa: E402
@@ -36,8 +37,9 @@ from om_batch_common import (  # noqa: E402
 )
 from batch_mark_done import sha256
 from batch_audit import audit, verify_sticker
-from batch_render import fingerprint
+from batch_render import fingerprint_ok
 from batch_analyze import grab_frames, sheet  # noqa: E402
+from batch_timeline import timeline  # noqa: E402
 
 
 def decode_errors(path: str) -> str:
@@ -49,6 +51,36 @@ def decode_errors(path: str) -> str:
 def av_gap(info):
     a, v = info["audio"], info["video"]
     return a["start_time"] + a["duration"] - v["start_time"] - v["duration"]
+
+
+def pcm_mono(path: str, sr: int = 44100) -> np.ndarray:
+    raw = subprocess.check_output(
+        [FFMPEG, "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", str(sr),
+         "-f", "s16le", "-"], env=env_with_ffmpeg())
+    return np.frombuffer(raw, np.int16).astype(np.float32)
+
+
+def trimmed_audio_check(base_path: str, final_path: str, offset: float, sr: int = 44100):
+    """成片音轨应等于原片音轨从 offset 秒起的尾部（重编码 AAC 一次，内容对齐）。"""
+    from scipy.signal import correlate
+    base = pcm_mono(base_path, sr)
+    fin = pcm_mono(final_path, sr)
+    exp = base[int(round(offset * sr)):]
+    n = min(len(exp), len(fin))
+    if n < sr:
+        return False, f"可比较音频过短（{n} 样本）"
+    x, y = fin[:n], exp[:n]
+    cc = correlate(x - x.mean(), y - y.mean(), mode="full", method="fft")
+    lag = int(np.argmax(cc)) - (n - 1)
+    xa, ya = (x[lag:], y[:n - lag]) if lag >= 0 else (x[:n + lag], y[-lag:])
+    denom = float(np.linalg.norm(xa) * np.linalg.norm(ya))
+    corr = float(np.dot(xa, ya) / denom) if denom else 0.0
+    lag_ms = lag / sr * 1000
+    dur_diff = len(fin) / sr - len(exp) / sr
+    ok = corr >= 0.97 and abs(lag_ms) <= 2.0 and abs(dur_diff) <= 0.1
+    detail = (f"与 base 自 {offset:.4f}s 起对齐：相关 {corr:.4f}，位移 {lag_ms:+.2f}ms，"
+              f"时长差 {dur_diff:+.3f}s（AAC 重编码一次）")
+    return ok, detail
 
 
 def review_job(root: Path, job: dict) -> dict:
@@ -74,9 +106,10 @@ def review_job(root: Path, job: dict) -> dict:
     err = decode_errors(final)
     check("解码无错误", err == "", err or "无错误")
 
+    expected_frames = sum(len(s[2]) for s in timeline(job, spec))
     if bv:
-        check("帧数与基准一致", fv.get("frames") == bv.get("frames"),
-              f"成片 {fv.get('frames')} / 基准 {bv.get('frames')}")
+        check("帧数与计划一致", fv.get("frames") == expected_frames,
+              f"成片 {fv.get('frames')} / 计划 {expected_frames}（基准 {bv.get('frames')}）")
         check("FPS 与基准一致", abs((fv.get("fps") or 0) - (bv.get("fps") or 0)) < 0.01,
               f"成片 {fv.get('fps')} / 基准 {bv.get('fps')}")
         check("分辨率与基准一致",
@@ -88,13 +121,26 @@ def review_job(root: Path, job: dict) -> dict:
 
     if not bv or not fv or not fa:
         raise ValueError("缺少原片、画面或音轨")
-    check("输入与渲染计划未变", job.get("render_key") == fingerprint(job, jdir), "核对计划及源文件哈希")
-    reference = spec.get("audio_reference") or base_path
-    mb, mf = audio_md5(reference), audio_md5(final)
-    check("音轨解码 MD5", bool(mb and mb == mf), f"基准 {mb} / 成片 {mf}")
-    ref_info = base if reference == base_path else probe(reference)
-    gap = av_gap(fin) - av_gap(dict(video=bv, audio=ref_info["audio"]))
-    check("未新增音画末端偏差", abs(gap) <= .05, f"{gap:.6f}s")
+    check("输入与渲染计划未变", fingerprint_ok(job, jdir), "核对计划及源文件哈希")
+    audio_offset = spec.get("audio_offset")
+    mf = audio_md5(final)
+    if audio_offset is None:
+        reference = spec.get("audio_reference") or base_path
+        mb = audio_md5(reference)
+        check("音轨解码 MD5", bool(mb and mb == mf), f"基准 {mb} / 成片 {mf}")
+        ref_info = base if reference == base_path else probe(reference)
+        gap = av_gap(fin) - av_gap(dict(video=bv, audio=ref_info["audio"]))
+        check("未新增音画末端偏差", abs(gap) <= .05, f"{gap:.6f}s")
+    else:
+        check("音轨按偏移对齐原片", *trimmed_audio_check(base_path, final, audio_offset))
+        gap = av_gap(fin) - av_gap(base)
+        check("未新增音画末端偏差", abs(gap) <= .05, f"{gap:.6f}s")
+        back_start = (spec.get("back") or {}).get("start")
+        if isinstance(back_start, int):
+            t_out = fv["start_time"] + spec["cut_frame"] / fv["fps"] - fa["start_time"]
+            t_base = bv["start_time"] + back_start / bv["fps"] - base["audio"]["start_time"]
+            diff = t_out + audio_offset - t_base
+            check("变装点音画对齐", abs(diff) <= .02, f"偏差 {diff * 1000:+.2f}ms")
     compare = job["compare"]
     pair = probe(compare, count_frames=True)
     pv = pair["video"]
@@ -108,12 +154,23 @@ def review_job(root: Path, job: dict) -> dict:
     res["timeline"] = stats
     check("逐帧来源（排除已声明区域）", not stats["suspect"],
           f"最大通道平均差 {max(stats['mad'])}，异常帧 {stats['suspect'][:20]}")
+    ov = spec.get("overlay")
+    if isinstance(ov, dict) and ov.get("file"):
+        o = stats.get("overlay") or {}
+        want = [int(ov.get("from", 0)), int(ov.get("to", fv["frames"]))]
+        check("贴图叠加时段", o.get("range") == want and o.get("frames") == want[1] - want[0]
+              and o.get("min_mad") is not None and o["min_mad"] > 10,
+              f"输出帧 {want[0]}..{want[1]-1} 贴图区最小平均差 {o.get('min_mad')}，叠加 {o.get('frames')} 帧")
     if spec.get("variant") == "restore" and not spec.get("restore"):
         raise ValueError("贴图任务缺少 restore")
     for item in spec.get("restore") or []:
         check("贴图还原 --ref", *verify_sticker(item, spec, job, jdir, fv["frames"]))
     res["sha256"], res["compare_sha256"] = sha256(Path(final)), sha256(Path(compare))
     res["notes"].append(f"目视核查候选：大脸 {stats['close_candidates'][:20]}，跳变 {stats['jumps'][:20]}")
+    if stats.get("face_free_alert"):
+        res["notes"].append(
+            "【需人复核】声明为原片不露脸的区间里检出人脸候选"
+            f"（Haar 易误报，须逐帧看图确认）：{stats['face_free_alert']}")
 
     # 验收卡
     n = fv.get("frames") or 0

@@ -9,7 +9,7 @@ import shutil
 import tempfile
 
 from batch_mark_done import sha256
-from batch_render import fingerprint
+from batch_render import fingerprint_ok
 from om_batch_common import is_skipped, iter_all_jobs, job_dir, save_job, write_queue
 
 
@@ -22,7 +22,7 @@ def deliver(root, job, expected, notes):
     if not notes.strip() or expected != review["sha256"]:
         raise ValueError("目视记录为空或不是本次验收的成片")
     workspace = job_dir(root, job["job_id"])
-    if fingerprint(job, workspace) != job.get("render_key"):
+    if not fingerprint_ok(job, workspace):
         raise ValueError("输入或计划已变更")
     folder = Path(job["folder"])
     if (folder.parent != root or folder.is_symlink() or not folder.is_dir()

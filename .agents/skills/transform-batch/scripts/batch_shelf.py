@@ -134,9 +134,14 @@ def upload(root, jid, final, compare, sha, meta, client):
                 dest = Path(tmp) / 'candidate'
                 url, _ = client.download_url(asset['id'])
                 client.download(url, dest)
-                score = mad(reference, frames(dest))
+                cand = frames(dest)
+                score = mad(reference, cand)
                 if score < 3:
-                    raise ValueError(f"near duplicate: {asset['id']} MAD={score:.3f}")
+                    # 多条成片共用同一前段素材时整体 MAD 会被前段拉低，尾部也必须足够像才算重复
+                    tail = max(1, len(reference) // 4)
+                    tail_score = mad(reference[-tail:], cand[-tail:])
+                    if tail_score < 3:
+                        raise ValueError(f"near duplicate: {asset['id']} MAD={score:.3f} tail={tail_score:.3f}")
     # Recheck immediately before upload and before recording the receipt.
     if validate(root, jid) != (final, compare, sha, meta):
         raise ValueError('job or manifest changed during preflight')
@@ -168,22 +173,89 @@ def upload(root, jid, final, compare, sha, meta, client):
     return receipt
 
 
+def replace_asset(root, jid, final, compare, sha, meta, client, multipart_body, sniff_mime_type):
+    path = root / '_batch' / 'uploaded_assets.json'
+    data = read(path) if path.exists() else {'assets': []}
+    assets = data.get('assets')
+    if not isinstance(assets, list) or any(not isinstance(r, dict) for r in assets):
+        raise ValueError('invalid existing receipts')
+    previous = [r for r in assets if r.get('job_id') == jid]
+    if len(previous) != 1 or not previous[0].get('id'):
+        raise ValueError('replace requires exactly one existing receipt with id')
+    asset_id = previous[0]['id']
+    client.ensure_login()
+    existing = client.find_existing([sha])
+    if existing and any(a.get('id') != asset_id for a in existing.values()):
+        raise ValueError('new file hash already exists as another asset; stopped')
+    current = client.get_asset(asset_id)
+    if not current.get('id'):
+        raise ValueError('existing remote asset has no id')
+    for key in ('folder', 'characterName'):
+        if current.get(key) != meta[key]:
+            raise ValueError('existing remote field mismatch: ' + key)
+    if current.get('contentType') and not str(current['contentType']).startswith('video/'):
+        raise ValueError('existing remote asset is not a video')
+    if validate(root, jid) != (final, compare, sha, meta):
+        raise ValueError('job or manifest changed during preflight')
+    if digest(final) != sha:
+        raise ValueError('final changed during preflight')
+    mime_type, _ = sniff_mime_type(final)
+    if not mime_type.startswith('video/'):
+        raise ValueError('final is not a video')
+    body = multipart_body(final, mime_type, {})
+    try:
+        status, payload = client.request(
+            'POST', f'/api/assets/{asset_id}/file', body,
+            {'Content-Type': body.content_type, 'Content-Length': str(body.length)})
+    finally:
+        body.file.close()
+    if status != 200:
+        raise ValueError(f'replace failed: HTTP {status} {payload}; inspect server before retry')
+    asset = client.get_asset(asset_id)
+    if asset.get('id') != asset_id:
+        raise ValueError('remote id changed')
+    verify(asset, meta, sha, final.stat().st_size)
+    if validate(root, jid) != (final, compare, sha, meta):
+        raise ValueError('job or manifest changed during replace; inspect server before retry')
+    receipt = {k: asset[k] for k in ('id', 'name', 'folder', 'tags', 'characterName', 'sha256', 'sizeBytes')}
+    receipt.update(job_id=jid, path=str(final))
+    data = read(path)
+    if not isinstance(data.get('assets'), list) or any(not isinstance(r, dict) for r in data['assets']):
+        raise ValueError('invalid existing receipts; inspect server before retry')
+    data['assets'] = [r for r in data['assets'] if r.get('job_id') != jid] + [receipt]
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    temp.replace(path)
+    return receipt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--job', required=True)
     parser.add_argument('--upload', action='store_true', help='authorized network preflight and upload')
+    parser.add_argument('--replace', action='store_true', help='replace the existing AIGC asset file recorded in uploaded_assets.json instead of creating a new asset')
     parser.add_argument('--client-dir', type=Path, default=Path('/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-upload/scripts'))
     args = parser.parse_args(argv)
     try:
         root = args.root.expanduser().resolve()
         final, compare, sha, meta = validate(root, args.job)
-        print(json.dumps({'job_id': args.job, 'path': str(final), 'sha256': sha, 'metadata': meta, 'mode': 'upload' if args.upload else 'offline'}, ensure_ascii=False))
+        print(json.dumps({'job_id': args.job, 'path': str(final), 'sha256': sha, 'metadata': meta, 'mode': ('replace' if args.replace else 'upload') if args.upload else 'offline'}, ensure_ascii=False))
         if args.upload:
             sys.path.insert(0, str(args.client_dir))
-            from upload_assets import Client, DEFAULT_API
+            from upload_assets import Client, DEFAULT_API, MultipartBody, sniff_mime_type
             client = Client(os.environ.get('AIGC_SHELF_URL', DEFAULT_API))
-            print(json.dumps(upload(root, args.job, final, compare, sha, meta, client), ensure_ascii=False))
+            if args.replace:
+                receipt = replace_asset(root, args.job, final, compare, sha, meta, client, MultipartBody, sniff_mime_type)
+            else:
+                receipt = upload(root, args.job, final, compare, sha, meta, client)
+            print(json.dumps(receipt, ensure_ascii=False))
         return 0
     except Exception as error:
         print(f'已停止：{error}', file=sys.stderr)

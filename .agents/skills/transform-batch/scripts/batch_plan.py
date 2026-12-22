@@ -142,7 +142,9 @@ def to_spec(plan: dict) -> dict:
     spec = {
         "approved": False,
         **{k: plan[k] for k in ("segments", "exclude_frames", "verified_generated", "review_masks",
-                                "restore", "audio_reference", "inputs") if k in plan},
+                                "restore", "audio_reference", "inputs", "original_face_free",
+                                "allow_short", "audio_offset", "a_max_src", "overlay")
+           if k in plan},
         "task_type": plan.get("task_type"),
         "variant": plan.get("variant"),
         "recipe": plan.get("recipe"),
@@ -157,7 +159,8 @@ def to_spec(plan: dict) -> dict:
         "steps": plan.get("steps") or [],
         "censor": plan.get("censor") or [],
         # 对比视频按哪一侧的帧数/音轨出：base（默认）或 final（成片更短 / 音轨已重定时）
-        "compare_pair_to": "final" if plan.get("audio_reference") else plan.get("compare_pair_to"),
+        "compare_pair_to": "final" if (plan.get("audio_reference") or plan.get("audio_offset") is not None
+                                       or plan.get("allow_short")) else plan.get("compare_pair_to"),
         "deliver_to_source": plan.get("deliver_to_source"),
         "final_output": plan.get("final_output"),
         "notes": plan.get("notes", ""),

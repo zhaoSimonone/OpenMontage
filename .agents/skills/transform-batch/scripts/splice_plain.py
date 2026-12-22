@@ -36,6 +36,9 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from om_batch_common import FFMPEG, audio_md5, env_with_ffmpeg, probe  # noqa: E402
 
@@ -61,6 +64,88 @@ def decoder(path: str, w: int, h: int, fps: float, start: int):
         p.stdout.close()
         p.kill()
         p.wait()
+
+
+def rgb2yuv(rgb):
+    r, g, b = rgb[:, :, 2], rgb[:, :, 1], rgb[:, :, 0]
+    Y = 16 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0
+    U = 128 + (-37.797 * r - 74.203 * g + 112.000 * b) / 255.0
+    V = 128 + (112.000 * r - 93.786 * g - 18.214 * b) / 255.0
+    return Y, U, V
+
+
+def build_overlay(path, x, y, canvas_wh, out_wh):
+    """RGBA sticker cropped sprite -> YUV planes + 4:2:0 block alpha/colour fields."""
+    st = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if st is None or st.ndim != 3 or st.shape[2] != 4:
+        raise SystemExit(f"overlay 必须是 RGBA PNG: {path}")
+    sh, sw = st.shape[:2]
+    cw, ch = canvas_wh
+    ow, oh = out_wh
+    fx, fy = ow / cw, oh / ch
+    nw, nh = int(round(sw * fx)), int(round(sh * fy))
+    ox, oy = int(round(x * fx)), int(round(y * fy))
+    if (nw, nh) != (sw, sh):
+        pl = st.astype(np.float32)
+        al = pl[:, :, 3] / 255.0
+        pre = cv2.resize(pl[:, :, :3] * al[:, :, None], (nw, nh), interpolation=cv2.INTER_LANCZOS4)
+        al2 = np.clip(cv2.resize(al, (nw, nh), interpolation=cv2.INTER_LANCZOS4), 0, 1)
+        rgb = np.clip(np.where(al2[:, :, None] > 1e-4,
+                               pre / np.maximum(al2[:, :, None], 1e-4), 0), 0, 255)
+        a = al2
+    else:
+        rgb = st[:, :, :3].astype(np.float32)
+        a = st[:, :, 3].astype(np.float32) / 255.0
+    if ox < 0 or oy < 0 or ox + nw > ow or oy + nh > oh:
+        raise SystemExit(f"overlay 越界: ({ox},{oy})+{nw}x{nh} 不在 {ow}x{oh}")
+    Yp, Up_l, Vp_l = rgb2yuv(rgb)
+    CH_, CW_ = oh // 2, ow // 2
+    IA = cv2.integral(a.astype(np.float64))
+    IUA = cv2.integral((a * Up_l).astype(np.float64))
+    IVA = cv2.integral((a * Vp_l).astype(np.float64))
+    BR0, BR1 = oy // 2, (oy + nh + 1) // 2
+    BC0, BC1 = ox // 2, (ox + nw + 1) // 2
+    A4 = np.zeros((BR1 - BR0, BC1 - BC0), np.float32)
+    UA4 = np.zeros_like(A4)
+    VA4 = np.zeros_like(A4)
+    for ri, r in enumerate(range(BR0, BR1)):
+        r0 = min(max(2 * r - oy, 0), nh)
+        r1 = min(max(2 * r + 2 - oy, 0), nh)
+        for ci, c in enumerate(range(BC0, BC1)):
+            c0 = min(max(2 * c - ox, 0), nw)
+            c1 = min(max(2 * c + 2 - ox, 0), nw)
+            if r1 <= r0 or c1 <= c0:
+                continue
+            A4[ri, ci] = (IA[r1, c1] - IA[r0, c1] - IA[r1, c0] + IA[r0, c0]) / 4.0
+            UA4[ri, ci] = (IUA[r1, c1] - IUA[r0, c1] - IUA[r1, c0] + IUA[r0, c0]) / 4.0
+            VA4[ri, ci] = (IVA[r1, c1] - IVA[r0, c1] - IVA[r1, c0] + IVA[r0, c0]) / 4.0
+    return {"Yp": Yp.astype(np.float32), "a": a.astype(np.float32),
+            "A4": A4, "UA4": UA4, "VA4": VA4,
+            "rect": (ox, oy, nw, nh),
+            "chroma": (BR0, BR1, BC0, BC1)}
+
+
+def blend_frame(buf, ov, W, H):
+    """YUV 域叠加：Y 逐像素 alpha 混合；U/V 按 4:2:0 块 alpha 加权平均。"""
+    FS = W * H
+    FSH = FS // 4
+    arr = np.frombuffer(buf, np.uint8).copy()
+    y = arr[:FS].reshape(H, W)
+    u = arr[FS:FS + FSH].reshape(H // 2, W // 2)
+    v = arr[FS + FSH:FS + 2 * FSH].reshape(H // 2, W // 2)
+    ox, oy, nw, nh = ov["rect"]
+    ya = y[oy:oy + nh, ox:ox + nw].astype(np.float32)
+    y[oy:oy + nh, ox:ox + nw] = np.clip(
+        ya + ov["a"] * (ov["Yp"] - ya) + 0.5, 0, 255).astype(np.uint8)
+    BR0, BR1, BC0, BC1 = ov["chroma"]
+    A4 = ov["A4"]
+    ub = u[BR0:BR1, BC0:BC1].astype(np.float32)
+    vb = v[BR0:BR1, BC0:BC1].astype(np.float32)
+    u[BR0:BR1, BC0:BC1] = np.clip(
+        ub * (1.0 - A4) + ov["UA4"] + 0.5, 0, 255).astype(np.uint8)
+    v[BR0:BR1, BC0:BC1] = np.clip(
+        vb * (1.0 - A4) + ov["VA4"] + 0.5, 0, 255).astype(np.uint8)
+    return arr.tobytes()
 
 
 def encoder(out: Path, w: int, h: int, fps_expr: str, crf: int, preset: str):
@@ -94,6 +179,13 @@ def main() -> int:
     ap.add_argument("--audio-offset", type=float, default=None,
                     help="音轨重定时：从基准音频的该秒起取（按音频流自身时间轴）。"
                          "需要重编码音频；不使用 -shortest")
+    ap.add_argument("--overlay", type=Path, help="RGBA 贴图 PNG（裁剪块，原生画布坐标）")
+    ap.add_argument("--overlay-x", type=int, default=0, help="贴图左上角在画布中的 x")
+    ap.add_argument("--overlay-y", type=int, default=0, help="贴图左上角在画布中的 y")
+    ap.add_argument("--overlay-canvas", type=int, nargs=2, default=[1016, 1806],
+                    metavar=("W", "H"), help="贴图原生画布尺寸")
+    ap.add_argument("--overlay-from", type=int, default=0, help="贴图出现首帧（含）")
+    ap.add_argument("--overlay-to", type=int, default=None, help="贴图消失首帧（不含）")
     args = ap.parse_args()
 
     base = probe(args.base, count_frames=True)
@@ -152,9 +244,16 @@ def main() -> int:
     enc = encoder(tmp_video, W, H, fps_expr, args.crf, args.preset)
     written = 0
     dup_a = dup_b = 0
+    ov = None
+    ov_from = args.overlay_from
+    ov_to = N if args.overlay_to is None else args.overlay_to
+    ov_count = 0
+    if args.overlay is not None:
+        ov = build_overlay(args.overlay, args.overlay_x, args.overlay_y,
+                           tuple(args.overlay_canvas), (W, H))
 
     def feed_segment(src_path, src_fps, start, out_frames, label):
-        nonlocal written, dup_a, dup_b
+        nonlocal written, dup_a, dup_b, ov_count
         gen = decoder(src_path, W, H, src_fps, start)
         cur_idx = start - 1  # 读到的第一帧就是源帧 start
         cur = None
@@ -172,7 +271,11 @@ def main() -> int:
                     dup_a += 1
                 else:
                     dup_b += 1
-            enc.stdin.write(cur)
+            data = cur
+            if ov is not None and ov_from <= written < ov_to:
+                data = blend_frame(cur, ov, W, H)
+                ov_count += 1
+            enc.stdin.write(data)
             written += 1
 
     try:
@@ -212,7 +315,7 @@ def main() -> int:
     tmp_video.unlink(missing_ok=True)
 
     out_info = probe(args.out, count_frames=True)
-    ov = out_info.get("video") or {}
+    out_v = out_info.get("video") or {}
     md5_base = audio_md5(args.base)
     md5_out = audio_md5(args.out)
     frames_expected = C + need_b
@@ -224,11 +327,11 @@ def main() -> int:
         "frames_expected": frames_expected,
         "output_shorter_than_base": frames_expected < N,
         "frames_written": written,
-        "frames_out": ov.get("frames"),
-        "fps_out": ov.get("fps"),
-        "size_out": [ov.get("width"), ov.get("height")],
+        "frames_out": out_v.get("frames"),
+        "fps_out": out_v.get("fps"),
+        "size_out": [out_v.get("width"), out_v.get("height")],
         "start_time_base": start_time,
-        "start_time_out": ov.get("start_time"),
+        "start_time_out": out_v.get("start_time"),
         "front": {"source": args.a, "src_fps": pa["fps"], "src_start": args.a_start,
                   "src_end": args.a_start + int(math.floor((need_a - 1) * pa["fps"] / base_fps)),
                   "out_frames": need_a,
@@ -242,6 +345,16 @@ def main() -> int:
         "audio_md5_base": md5_base,
         "audio_md5_out": md5_out,
         "audio_md5_equal": bool(md5_base and md5_out and md5_base == md5_out),
+        "overlay": (None if ov is None else {
+            "file": str(args.overlay),
+            "sprite_xy": [args.overlay_x, args.overlay_y],
+            "canvas": args.overlay_canvas,
+            "from": ov_from,
+            "to": ov_to,
+            "frames_overlaid": ov_count,
+            "rect_out": ov["rect"],
+            "yuv_domain": True,
+        }),
         "encode": {"codec": "libx264", "crf": args.crf, "preset": args.preset,
                    "pix_fmt": "yuv420p", "single_encode": True},
         "output": str(args.out),
