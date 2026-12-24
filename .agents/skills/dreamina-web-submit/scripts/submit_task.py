@@ -151,10 +151,18 @@ def title_match(text, title):
 
 def compose_open():
     items = G.snap_ocr()
-    return any("积分畅用" in i["text"] for i in items)
+    if any("积分畅用" in i["text"] for i in items):
+        return True
+    reg = G.ocr_region("/tmp/dg_shot.png", 540, 800, 1500, 1020, upscale=2)
+    return any("积分畅用" in i["text"] or ("积分" in i["text"] and "用" in i["text"]) for i in reg)
 
 
 def close_compose():
+    for _ in range(2):
+        if not compose_open():
+            return True
+        G.key("escape")
+        time.sleep(0.8)
     for pt in (EMPTY_CANVAS_SAFE, (250, 750), (200, 650), (300, 500), (300, 300)):
         if not compose_open():
             return True
@@ -661,6 +669,14 @@ def set_duration(nid, target):
             time.sleep(1.3)
             sh = G.screenshot()
             items = _bar_items(sh)
+        has_real = any(re.match(r"^\d+\s*[sS]", i["text"].strip()) for i in items)
+        if not has_real:
+            chev = next((i for i in items if "全能参" in i["text"]), None)
+            if chev is not None:
+                G.click(chev["cx"] + 42, chev["cy"])
+                time.sleep(0.9)
+                sh = G.screenshot()
+                items = _bar_items(sh)
         cands = _duration_cands(sh, items)
         if not cands:
             continue
@@ -914,14 +930,79 @@ def wait_canvas_idle(exclude, timeout=7200):
     return False
 
 
-def submit(nid, target, ratio="9:16", timeout=20):
+
+def set_model(nid, target):
+    """切换/确认 composer 的模型（CLI 校验 generation.model）。
+    target 为 CLI 模型 id：seedance_2.0_fast_vip / seedance_2.0_mini。"""
+    query = "2.0 Mini" if target.endswith("mini") else "2.0 Fast VIP"
+    for attempt in range(4):
+        n = node_show(nid) or {}
+        cur = (n.get("generation") or {}).get("model")
+        if cur == target:
+            log(f"model ok: {cur}")
+            return True
+        sh = G.screenshot()
+        anchor = next((i for i in G.ocr(sh)
+                       if "seedance" in i["text"].lower() and 760 <= i["cy"] <= 980), None)
+        if anchor is None:
+            raise Fail("底栏未找到模型选择器（Seedance 文案）")
+        G.click(anchor["cx"], anchor["cy"])
+        time.sleep(1.3)
+        sh = G.screenshot()
+        menu_items = [i for i in G.ocr(sh) if 340 <= i["cy"] <= 820]
+        sbox = next((i for i in menu_items if "搜索" in i["text"]), None)
+        if sbox is None:
+            sbox = next((i for i in menu_items if i["text"].strip().startswith("Q")), None)
+        if sbox is not None:
+            G.click(sbox["cx"], sbox["cy"])
+            time.sleep(0.5)
+            G.key("a", "cmd")
+            time.sleep(0.2)
+            G.setclip_text(query)
+            G.key("v", "cmd")
+            time.sleep(1.0)
+            sh = G.screenshot()
+            menu_items = [i for i in G.ocr(sh) if 340 <= i["cy"] <= 820]
+        want_tokens = ("mini",) if target.endswith("mini") else ("fast", "vip")
+        cand = next((i for i in menu_items
+                     if "seedance" in i["text"].lower() and all(t in i["text"].lower() for t in want_tokens)), None)
+        if cand is None:
+            # OCR 可能截断，退而匹配 2.0 + 关键字
+            cand = next((i for i in menu_items
+                         if "2.0" in i["text"] and want_tokens[0] in i["text"].lower()), None)
+        if cand is None:
+            G.key("escape")
+            time.sleep(0.6)
+            continue
+        G.click(cand["cx"], cand["cy"])
+        time.sleep(1.4)
+        n = node_show(nid) or {}
+        got = (n.get("generation") or {}).get("model")
+        log(f"set_model attempt {attempt + 1}: want={target} got={got}")
+        if got == target:
+            return True
+        G.key("escape")
+        time.sleep(0.5)
+    raise Fail(f"模型切换失败: want={target}")
+
+
+
+def _qiyong_item(sh):
+    t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+    if t is None:
+        reg = G.ocr_region(sh, 540, 800, 1500, 1020, upscale=2)
+        t = next((i for i in reg if "积分畅用" in i["text"] or ("积分" in i["text"] and "用" in i["text"])), None)
+    return t
+
+
+def submit(nid, target, ratio="9:16", timeout=20, model="seedance_2.0_fast_vip"):
     n = node_show(nid)
     gen = (n or {}).get("generation", {})
     problems = []
     if gen.get("durationSeconds") != target:
         problems.append(f"duration={gen.get('durationSeconds')} want={target}")
-    if gen.get("model") != "seedance_2.0_fast_vip":
-        problems.append(f"model={gen.get('model')}")
+    if gen.get("model") != model:
+        problems.append(f"model={gen.get('model')} want={model}")
     if gen.get("ratio") != ratio or gen.get("resolution") != "720p" or gen.get("outputCount") != 1:
         problems.append(f"spec={gen.get('ratio')}/{gen.get('resolution')}/{gen.get('outputCount')} wantRatio={ratio}")
     if problems:
@@ -935,13 +1016,13 @@ def submit(nid, target, ratio="9:16", timeout=20):
         ensure_fg()  # 等待期间用户可能切走 app / 弹出系统弹窗，点击前再确认一次
         time.sleep(1.5)  # 让画布 UI 从上一个任务结束的刷新中稳定
         sh = G.screenshot()
-        t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+        t = _qiyong_item(sh)
         if t is None:
             # 偶发：任务状态切换瞬间面板重绘/遮挡导致 OCR 未识别，重试几次；仍没有则尝试重新打开目标节点 compose
             for _ in range(3):
                 time.sleep(1.5)
                 sh = G.screenshot()
-                t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+                t = _qiyong_item(sh)
                 if t:
                     break
         if t is None:
@@ -953,7 +1034,7 @@ def submit(nid, target, ratio="9:16", timeout=20):
                 log(f"重新打开 compose 失败: {e}")
             time.sleep(1.0)
             sh = G.screenshot()
-            t = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+            t = _qiyong_item(sh)
         if t is None:
             dbg = f"/tmp/submit_no_bar_{nid}.png"
             shutil.copy(sh, dbg)
@@ -980,7 +1061,7 @@ def submit(nid, target, ratio="9:16", timeout=20):
             for _ in range(3):
                 time.sleep(1.2)
                 sh = G.screenshot()
-                t2 = next((i for i in G.ocr(sh) if "积分畅用" in i["text"]), None)
+                t2 = _qiyong_item(sh)
                 if t2:
                     pt = G.find_submit(sh, (t2["cy"] - 30, t2["cy"] + 30))
                 if pt:
@@ -1025,6 +1106,8 @@ def main():
     ap.add_argument("--title", required=True)
     ap.add_argument("--duration", type=int, required=True)
     ap.add_argument("--ratio", default="9:16", help="画面比例 9:16（默认）或 16:9 等")
+    ap.add_argument("--model", default="seedance_2.0_fast_vip",
+                    help="模型 id：seedance_2.0_fast_vip（默认）或 seedance_2.0_mini")
     ap.add_argument("--slug", default=None)
     ap.add_argument("--node-id", default=None, help="复用已存在的空草稿节点")
     ap.add_argument("--resume-loose", action="store_true",
@@ -1051,6 +1134,7 @@ def main():
             log("refs already uploaded")
         else:
             refs = upload_refs(nid, a.image, a.video, slug, existing)
+        set_model(nid, a.model)
         set_ratio(nid, a.ratio)
         set_duration(nid, a.duration)
     else:
@@ -1060,6 +1144,7 @@ def main():
         time.sleep(0.8)
         if not compose_open():
             ensure_compose_open(nid, item.get("title"))
+        set_model(nid, a.model)
         refs = upload_refs(nid, a.image, a.video, slug)
         set_ratio(nid, a.ratio)
         set_duration(nid, a.duration)
@@ -1080,7 +1165,7 @@ def main():
                 log("warn: 改名未完成，继续以当前标题提交")
             else:
                 log("title already target")
-    sub = submit(nid, a.duration, a.ratio)
+    sub = submit(nid, a.duration, a.ratio, model=a.model)
     out = {"title": a.title, "nodeId": nid, "duration": a.duration, "dir": a.dir, **sub}
     print("RESULT " + json.dumps(out, ensure_ascii=False), flush=True)
 

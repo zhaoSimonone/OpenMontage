@@ -211,10 +211,19 @@ def _pixels(path):
     return Image.open(path).convert("RGB")
 
 
+def _qiyong_hits(path):
+    """全屏 OCR 找「0积分畅用」；长提示词/多行输入时全屏 OCR 偶发漏掉底栏右侧，裁剪底栏区域放大兜底。"""
+    items = ocr(path)
+    hits = [i for i in items if "积分畅用" in i["text"] or ("积分" in i["text"] and "用" in i["text"])]
+    if hits:
+        return hits
+    items = ocr_region(path, 540, 800, 1500, 1020, upscale=2)
+    return [i for i in items if "积分畅用" in i["text"] or ("积分" in i["text"] and "用" in i["text"])]
+
+
 def toggle_on(path="/tmp/dg_shot.png"):
     """定位底栏「0积分畅用」文本并在其左侧采样开关的蓝色像素。"""
-    items = ocr(path)
-    hits = [i for i in items if "积分畅用" in i["text"] or "积分" in i["text"] and "用" in i["text"]]
+    hits = _qiyong_hits(path)
     if not hits:
         return None
     t = hits[0]
