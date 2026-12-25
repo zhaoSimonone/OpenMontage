@@ -143,8 +143,8 @@ ORG=/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-organize/sc
 **AIGC 上传**
 
 14. `parentAssetIds` **只能走 CLI `--parent-asset-id`**，写进 manifest 无效。
-15. 元数据校验（`shelf_client.validate_metadata`）：标题 1–32 字（按 `len(name.strip())`）、禁含 `·` 和 `.`；标签 3–5 个、互异、不含空格和逗号；IP 片标签必须含**作品名 + 角色名**。
-    库内已有超长标题时改不动（本次父条目 34 字），只能去掉一个词并把该词保留在标签里——**必须向用户说明**。
+15. 元数据按 [AIGC 上架约定](references/shelf.md) 校验：视频名为 `YYMMDD-批次号-原标题`，仅原标题计 1–32 字、禁含 `·` 和 `.`；标签 3–5 个、互异、不含空格和逗号；IP 片标签必须含**作品名 + 角色名**。
+    旧客户端或服务端若对完整名称限长，停止并报告，不得自动删词或截断。
 16. 服务端会把 `tags` 数组排序后返回，集合相同即一致，**不要为顺序做写回**。
 17. 上传前先查重：脚本内置 `POST /api/assets/check-hashes`（SHA-256）；再对**库内同角色近似素材做感知比对**（缩到 64×64 灰度算 MAD，`<3` 视为同一画面）。
     本次实测：库里「换发版」其实就是我们**没选**的那条生成素材（字节数相同），靠 MAD 比对才确认成片不是重复。

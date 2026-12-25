@@ -235,6 +235,11 @@ $VPY $S/batch_review.py --root "$ROOT"
 $VPY "$S/batch_deliver.py" --root "$ROOT" --job "$JOB" --visual-pass --visual-sha256 "$REVIEW_SHA" --notes "$VISUAL_NOTES" --cut-notes "$CUT_NOTES"
 ```
 
+**AIGC 视频名称必须为 `YYMMDD-批次号-原标题`。** 例如 2026 年的 `1218视频/素材/第一批` 对应
+`261218-1-条纹T恤变装菱格女仆装`。只计算原标题的 1–32 字，日期、批次号和两个连字符均不计入。
+上传清单的 `name` 优先填原标题，由 `batch_shelf.py` 根据 ROOT 补齐或核验。禁止重复加前缀、截断标题
+或拿上传日期、任务编号代替原片日期、批次号。路径缺信息时用清单顶层 `batchPrefix` 固定整批前缀。
+
 上传必须单独获授权。按 [AIGC 上架约定](references/shelf.md) 运行 batch_shelf.py，通过回读后执行 batch_mark_done.py --root "$ROOT" --job "$JOB" --apply。
 大头特写、身份泄漏帧数、黑条残余、贴图稳定性**不在本脚本自动判定**，须结合成片目视、验收卡与专项 verify 输出。
 

@@ -2,10 +2,12 @@
 """Validate one delivered job offline; optionally deduplicate and upload to AIGC Shelf."""
 from __future__ import annotations
 import argparse
+from datetime import date
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,113 @@ def digest(path):
 
 def read(path):
     return json.loads(path.read_text(encoding='utf-8'))
+
+
+PREFIX = re.compile(r'([0-9]{6})-([1-9][0-9]*)-')
+DATE_DIR = re.compile(r'((?:20)?[0-9]{6}|[0-9]{4})视频')
+BATCH_DIR = re.compile(r'第([0-9]+|[一二三四五六七八九十两]+)批')
+DIGITS = '零一二三四五六七八九'
+
+
+def batch_number(token):
+    if token.isdecimal():
+        number = int(token)
+        if number > 0:
+            return number
+    token = token.replace('两', '二')
+    if re.fullmatch('[一二三四五六七八九]?十[一二三四五六七八九]?', token):
+        tens, units = token.split('十')
+        return 10 * DIGITS.index(tens or '一') + DIGITS.index(units or '零')
+    if len(token) == 1 and token in DIGITS[1:]:
+        return DIGITS.index(token)
+    raise ValueError(f'无法识别批次号: {token}')
+
+
+def check_date(value):
+    try:
+        date(2000 + int(value[:2]), int(value[2:4]), int(value[4:]))
+    except ValueError as exc:
+        raise ValueError(f'批次日期无效: {value}') from exc
+
+
+def asset_name(root, name, batch_prefix=None):
+    """Resolve one upload title without rewriting the manifest or local files."""
+    if not isinstance(name, str):
+        raise ValueError('缺少素材标题')
+    existing = PREFIX.match(name)
+    title = name[existing.end():] if existing else name
+    if (not 1 <= len(title) <= 32 or title != title.strip() or any(c in title for c in '.·')
+            or re.match(r'^[0-9]{6}-', title)):
+        raise ValueError('原标题须为 1–32 字，禁用 . 或 ·，不能重复或误写批次前缀')
+    if batch_prefix is not None and (not isinstance(batch_prefix, str) or not PREFIX.fullmatch(batch_prefix)):
+        raise ValueError('batchPrefix 格式应为 YYMMDD-批次号-')
+    if existing and batch_prefix and existing[0] != batch_prefix:
+        raise ValueError('素材前缀与 batchPrefix 不一致')
+    explicit = batch_prefix or (existing[0] if existing else None)
+    dates, numbers = set(), set()
+    for part in root.parts:
+        day = DATE_DIR.fullmatch(part)
+        batch = BATCH_DIR.fullmatch(part)
+        if day:
+            value = day[1][-6:]
+            if len(value) == 4:
+                # A saved prefix pins the year when reopening an MMDD batch next year.
+                year = explicit[:2] if explicit else f'{date.today().year % 100:02d}'
+                value = year + value
+            dates.add(value)
+        if batch:
+            numbers.add(batch_number(batch[1]))
+    if explicit:
+        day, number, _ = explicit.split('-')
+        dates.add(day)
+        numbers.add(int(number))
+    if len(dates) > 1 or len(numbers) > 1:
+        raise ValueError('日期或批次与 ROOT 不一致')
+    if not dates or not numbers:
+        raise ValueError('ROOT 缺少日期或批次，请在清单提供 batchPrefix 或完整标题')
+    day = dates.pop()
+    check_date(day)
+    return f'{day}-{numbers.pop()}-{title}'
+
+
+def manifest_prefix(manifest):
+    """Pin one common prefix, independent of the order of old and bare titles."""
+    prefix = manifest.get('batchPrefix')
+    for item in manifest.get('items', []):
+        if not isinstance(item, dict):
+            raise ValueError('无效的上传清单条目')
+        name = item.get('name')
+        match = PREFIX.match(name) if isinstance(name, str) else None
+        if match:
+            if prefix is not None and prefix != match[0]:
+                raise ValueError('上传清单包含不同批次前缀')
+            prefix = match[0]
+    return prefix
+
+
+def normalize_manifest(root):
+    """Optional, offline bulk migration. Validate every name before replacing the file."""
+    path = root / '_batch' / 'upload_manifest.json'
+    manifest = read(path)
+    items = manifest.get('items')
+    if not isinstance(items, list) or not items:
+        raise ValueError('上传清单缺少 items')
+    prefix = manifest_prefix(manifest)
+    changed = 0
+    for item in items:
+        name = asset_name(root, item.get('name'), prefix)
+        prefix = PREFIX.match(name)[0]
+        if item['name'] != name:
+            item['name'] = name
+            changed += 1
+    if changed or manifest.get('batchPrefix') != prefix:
+        manifest['batchPrefix'] = prefix
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
+            temp = Path(f.name)
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+        temp.replace(path)
+    return {'batchPrefix': prefix, 'updated': changed, 'items': len(items)}
 
 
 def validate(root, jid):
@@ -50,14 +159,14 @@ def validate(root, jid):
         raise ValueError('missing original cut and blue return review')
     if review.get('compare_sha256') != digest(compare):
         raise ValueError('comparison hash mismatch')
-    items = read(batch / 'upload_manifest.json').get('items', [])
+    manifest = read(batch / 'upload_manifest.json')
+    items = manifest.get('items', [])
     matches = [x for x in items if isinstance(x, dict) and x.get('path') == str(final)]
     if len(matches) != 1:
         raise ValueError('manifest must contain exactly one final path')
     item = matches[0]
     name, tags, character = item.get('name'), item.get('tags'), item.get('characterName')
-    if not isinstance(name, str) or name != name.strip() or not 1 <= len(name) <= 32 or any(c in name for c in '.·'):
-        raise ValueError('invalid title')
+    name = asset_name(root, name, manifest_prefix(manifest))
     if (not isinstance(tags, list) or not 3 <= len(tags) <= 5
             or any(not isinstance(t, str) or not t.strip() or t != t.strip() for t in tags)
             or len(set(tags)) != len(tags)):
@@ -66,7 +175,7 @@ def validate(root, jid):
         raise ValueError('characterName is required')
     if item.get('folder') != '我的创作':
         raise ValueError('folder must be 我的创作')
-    metadata = {k: item[k] for k in ('name', 'folder', 'tags', 'characterName')}
+    metadata = dict(name=name, folder=item['folder'], tags=tags, characterName=character)
     return final, compare, sha, metadata
 
 
@@ -192,11 +301,13 @@ def replace_asset(root, jid, final, compare, sha, meta, client, multipart_body, 
     if existing and any(a.get('id') != asset_id for a in existing.values()):
         raise ValueError('new file hash already exists as another asset; stopped')
     current = client.get_asset(asset_id)
-    if not current.get('id'):
-        raise ValueError('existing remote asset has no id')
-    for key in ('folder', 'characterName'):
+    if current.get('id') != asset_id:
+        raise ValueError('existing remote asset id mismatch')
+    for key in ('name', 'folder', 'characterName'):
         if current.get(key) != meta[key]:
             raise ValueError('existing remote field mismatch: ' + key)
+    if sorted(current.get('tags') or []) != sorted(meta['tags']):
+        raise ValueError('existing remote field mismatch: tags')
     if current.get('contentType') and not str(current['contentType']).startswith('video/'):
         raise ValueError('existing remote asset is not a video')
     if validate(root, jid) != (final, compare, sha, meta):
@@ -242,13 +353,20 @@ def replace_asset(root, jid, final, compare, sha, meta, client, multipart_body, 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--job', required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--job')
+    mode.add_argument('--normalize-manifest', action='store_true', help='离线校验并写入整批标题前缀')
     parser.add_argument('--upload', action='store_true', help='authorized network preflight and upload')
     parser.add_argument('--replace', action='store_true', help='replace the existing AIGC asset file recorded in uploaded_assets.json instead of creating a new asset')
     parser.add_argument('--client-dir', type=Path, default=Path('/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-upload/scripts'))
     args = parser.parse_args(argv)
     try:
         root = args.root.expanduser().resolve()
+        if args.normalize_manifest:
+            if args.upload or args.replace:
+                raise ValueError('--normalize-manifest 仅限离线使用')
+            print(json.dumps(normalize_manifest(root), ensure_ascii=False))
+            return 0
         final, compare, sha, meta = validate(root, args.job)
         print(json.dumps({'job_id': args.job, 'path': str(final), 'sha256': sha, 'metadata': meta, 'mode': ('replace' if args.replace else 'upload') if args.upload else 'offline'}, ensure_ascii=False))
         if args.upload:

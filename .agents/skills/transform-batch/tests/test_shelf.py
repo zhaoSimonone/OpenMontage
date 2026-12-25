@@ -15,9 +15,9 @@ class ShelfTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
+        self.root = Path(self.tmp.name).resolve() / '20261218视频' / '素材' / '第一批' / 'batch'
         self.folder = self.root / 'source'
-        self.folder.mkdir()
+        self.folder.mkdir(parents=True)
         self.final = self.folder / 'final.mp4'
         self.compare = self.folder / '对比_final.mp4'
         self.final.write_bytes(b'final')
@@ -45,6 +45,68 @@ class ShelfTest(unittest.TestCase):
         self.job['delivered'].reverse(); self.save()
         with self.assertRaises(ValueError): shelf.validate(self.root, 'one')
 
+    def test_batch_titles(self):
+        title = '条纹T恤变装菱格女仆装'
+        root = Path('/AIGC/1218视频/素材/第一批/jimeng')
+        with patch.object(shelf, 'date', wraps=shelf.date) as clock:
+            clock.today.return_value = shelf.date(2026, 12, 25)
+            self.assertEqual(shelf.asset_name(root, title), '261218-1-' + title)
+        self.assertEqual(shelf.asset_name(root, title, '251218-1-'), '251218-1-' + title)
+        for batch, num in [('第三批', 3), ('第12批', 12), ('第二十一批', 21)]:
+            raw = '蓝' * 31 + '🎥'
+            path = Path('261218视频') / batch
+            full = f'261218-{num}-' + raw
+            self.assertEqual(shelf.asset_name(path, raw), full)
+            self.assertEqual(shelf.asset_name(path, full), full)
+        for name in ['261218-1-', '261218-1- 正文', '261218-1-' + '蓝'*33,
+                     '261218-1-261218-1-正文', '261219-1-正文', '261218-2-正文',
+                     '261218-0-正文', '261218-01-正文', '261218-1-文.字', '261218-1-文·字']:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                shelf.asset_name(self.root, name)
+
+    def test_missing_path_and_invalid_dates(self):
+        with self.assertRaises(ValueError):
+            shelf.asset_name(Path('/tmp'), '原标题')
+        for name in ['260229-1-正文', '261332-1-正文']:
+            with self.assertRaises(ValueError):
+                shelf.asset_name(Path('/tmp'), name)
+        self.assertEqual(shelf.asset_name(Path('/tmp'), '原标题', '240229-1-'), '240229-1-原标题')
+        self.assertEqual(shelf.asset_name(Path('/tmp'), '240229-1-原标题'), '240229-1-原标题')
+
+    def test_mixed_manifest_year_is_stable(self):
+        items = [{'name': '原标题'}, {'name': '251218-1-历史标题'}]
+        for order in [items, items[::-1]]:
+            self.assertEqual(shelf.manifest_prefix({'items': order}), '251218-1-')
+        with self.assertRaises(ValueError):
+            shelf.manifest_prefix({'items': items, 'batchPrefix': '261218-1-'})
+
+    def test_replace_checks_name_before_post(self):
+        client = unittest.mock.Mock()
+        client.find_existing.return_value = {}
+        client.get_asset.return_value = dict(self.meta, id='remote')
+        (self.batch / 'uploaded_assets.json').write_text(json.dumps(
+            {'assets': [{'job_id': 'one', 'id': 'remote'}]}))
+        with self.assertRaisesRegex(ValueError, 'mismatch: name'):
+            shelf.replace_asset(self.root, 'one', *shelf.validate(self.root, 'one'), client, None, None)
+        client.request.assert_not_called()
+
+    def test_manifest_migration(self):
+        path = self.batch / 'upload_manifest.json'
+        before = path.read_bytes()
+        self.assertEqual(shelf.validate(self.root, 'one')[3]['name'], '261218-1-红色裙装')
+        self.assertEqual(path.read_bytes(), before)
+        manifest = shelf.read(path)
+        manifest['items'].append({'name': '261218-2-错批'})
+        path.write_text(json.dumps(manifest))
+        invalid = path.read_bytes()
+        with self.assertRaises(ValueError):
+            shelf.normalize_manifest(self.root)
+        self.assertEqual(path.read_bytes(), invalid)
+        path.write_bytes(before)
+        self.assertEqual(shelf.main(['--root', str(self.root), '--normalize-manifest']), 0)
+        self.assertEqual(shelf.read(path)['items'][0]['name'], '261218-1-红色裙装')
+        self.assertEqual(shelf.normalize_manifest(self.root)['updated'], 0)
+
     def test_metadata(self):
         for key, invalid in [('name', 'a.b'), ('name', 'x' * 33), ('tags', ['a', 'b']), ('characterName', '')]:
             old = self.meta[key]; self.meta[key] = invalid; self.save()
@@ -59,12 +121,13 @@ class ShelfTest(unittest.TestCase):
             def upload(self, path, meta): return {'id': 'remote'}
             def get_asset(self, id):
                 return {'id': id, **self_meta, 'sha256': sha, 'sizeBytes': self_size}
-        self_meta, sha, self_size = self.meta, shelf.digest(self.final), self.final.stat().st_size
+        self_meta, sha, self_size = dict(self.meta, name="261218-1-红色裙装"), shelf.digest(self.final), self.final.stat().st_size
         args = shelf.validate(self.root, 'one')
         (self.batch / 'uploaded_assets.json').write_text(json.dumps({'assets': [{'job_id': 'other'}]}))
         with patch.object(shelf, 'duration', return_value=10):
             receipt = shelf.upload(self.root, 'one', *args, Client())
         self.assertEqual(receipt['sha256'], sha)
+        self.assertEqual(receipt['name'], '261218-1-红色裙装')
         self.assertEqual(len(shelf.read(self.batch / 'uploaded_assets.json')['assets']), 2)
         class Duplicate(Client):
             def find_existing(self, hashes): return {sha: {'id': 'existing'}}
