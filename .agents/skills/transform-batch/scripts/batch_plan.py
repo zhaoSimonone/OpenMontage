@@ -48,6 +48,11 @@ def validate(root: Path, job: dict, plan: dict, policy: dict) -> list[str]:
     errs: list[str] = []
     jid = job["job_id"]
 
+    osize = plan.get("output_size")
+    if osize is not None:
+        if (not isinstance(osize, (list, tuple)) or len(osize) != 2
+                or any(type(x) != int or x <= 0 or x % 2 for x in osize)):
+            errs.append(f"output_size 必须是两个正偶数 [宽, 高]: {osize}")
     for k in ("headline", "task_type", "steps_human", "decisions"):
         if k not in plan:
             errs.append(f"缺字段 {k}")
@@ -143,7 +148,8 @@ def to_spec(plan: dict) -> dict:
         "approved": False,
         **{k: plan[k] for k in ("segments", "exclude_frames", "verified_generated", "review_masks",
                                 "restore", "audio_reference", "inputs", "original_face_free",
-                                "allow_short", "audio_offset", "a_max_src", "overlay")
+                                "allow_short", "audio_offset", "a_max_src", "overlay",
+                                "output_size", "scale_flags")
            if k in plan},
         "task_type": plan.get("task_type"),
         "variant": plan.get("variant"),

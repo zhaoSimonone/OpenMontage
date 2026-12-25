@@ -130,7 +130,7 @@ body{background:var(--bg);color:var(--text);font-family:'Outfit','PingFang SC','
 .mono{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;overflow-wrap:anywhere}
 .sub,.paths li,.kv dd,.lead p{overflow-wrap:anywhere}
 header{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:flex-end;justify-content:space-between;padding-bottom:18px;border-bottom:1px solid var(--line)}
-h1{font-size:28px;line-weight:600;letter-spacing:-.01em;margin:0}
+h1{font-size:28px;line-weight:600;letter-spacing:-.01em;margin:0;overflow-wrap:anywhere;word-break:break-word}
 .sub{color:var(--muted);margin:6px 0 0}
 .stamp{color:var(--dim);font-size:12.5px;text-align:right}
 .stamp b{color:var(--body);font-weight:500}
@@ -273,7 +273,7 @@ def build_page(root: Path, jobs: list, notes: dict, title: str) -> str:
             heavy += len(list(cdir.glob(pat)))
     cleanup_state = "试验产物已清理" if heavy == 0 else f"试验产物待清理（剩 {heavy} 件）"
     times = [j["completed_at"] for j in jobs if j["completed_at"]]
-    batch_done = max(times) if times and len(delivered) == n else None
+    batch_done = max(times) if times and len(delivered) + len(skipped) == n else None
     now = time.time()
 
     jn = notes.get("jobs") or {}
@@ -463,7 +463,7 @@ def main() -> int:
     out = Path(args.out).expanduser() if args.out else (root / "执行进度.html")
     out.write_text(page, encoding="utf-8")
     times = [j["completed_at"] for j in jobs if j["completed_at"]]
-    batch_done = max(times) if times and all(j.get("delivered") for j in jobs) else None
+    batch_done = max(times) if times and all(j.get("delivered") or j.get("skipped") for j in jobs) else None
     print(f"已生成 {out}（{len(jobs)} 个任务 · 批次完成时间 {fmt_iso(batch_done)}）")
     return 0
 

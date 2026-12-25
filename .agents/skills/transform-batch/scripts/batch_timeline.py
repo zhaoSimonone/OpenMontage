@@ -166,13 +166,16 @@ def render(job, out):
     if v["frames"] != sum(len(s[2]) for s in spans):
         raise ValueError("原片帧数变更，请重做分析")
     width, height = v["width"], v["height"]
+    if spec.get("output_size"):
+        width, height = (int(x) for x in spec["output_size"])
+    scale_flags = spec.get("scale_flags") or "bicubic"
     with TemporaryDirectory(dir=out.parent) as tmp:
         video = Path(tmp) / "video.mp4"
         enc = encoder(video, width, height, str(rate(v)), spec.get("crf", 16),
                       spec.get("preset", "slow"))
         with enc:
             for pos, path, indices in spans:
-                with closing(decoder(path, width, height, None, indices[0])) as frames:
+                with closing(decoder(path, width, height, None, indices[0], scale_flags)) as frames:
                     current = indices[0] - 1
                     for target in indices:
                         while current < target:
