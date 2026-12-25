@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
@@ -13,7 +14,7 @@ from batch_render import fingerprint_ok
 from om_batch_common import is_skipped, iter_all_jobs, job_dir, save_job, write_queue
 
 
-def deliver(root, job, expected, notes):
+def deliver(root, job, expected, notes, *, cut_notes=None):
     review = job.get("review") or {}
     spec = job["spec"]
     if (is_skipped(job) or job.get("status") not in ("reviewed", "delivered")
@@ -21,6 +22,14 @@ def deliver(root, job, expected, notes):
         raise ValueError("任务未通过批准和机器验收")
     if not notes.strip() or expected != review["sha256"]:
         raise ValueError("目视记录为空或不是本次验收的成片")
+    audit = review.get("cut_audit") or {}
+    if not audit.get("paired_pages") or not cut_notes or not cut_notes.strip():
+        raise ValueError("缺少原片逐帧对照验收或 --cut-notes 卡点复核记录")
+    candidates = set(audit["missing_candidates"] + audit["extra_candidates"]
+                     + audit["weak_edges"] + audit["undeclared_jumps"])
+    recorded = {int(x) for x in re.findall(r"f([0-9]+)", cut_notes)}
+    if candidates - recorded:
+        raise ValueError(f"请在 --cut-notes 中逐项记录疑点帧 f编号 及判定依据: {sorted(candidates-recorded)}")
     workspace = job_dir(root, job["job_id"])
     if not fingerprint_ok(job, workspace):
         raise ValueError("输入或计划已变更")
@@ -56,7 +65,9 @@ def deliver(root, job, expected, notes):
                 if dest.exists() and path.samefile(dest):
                     dest.unlink()
             raise
-    job["visual"] = {"sha256": expected, "notes": notes, "blue_first_half": True,
+    job["visual"] = {"sha256": expected, "notes": notes, "cut_notes": cut_notes,
+                     "original_cuts_checked": True, "blue_returns_checked": True,
+                     "post_looks": spec["post_looks"],
                      "no_closeups": True, "seams_and_overlays_checked": True}
     job["status"] = "delivered"
     job["delivered"] = [str(dest) for _, dest, _ in pairs]
@@ -70,7 +81,9 @@ def main():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--job", required=True)
     parser.add_argument("--visual-sha256", required=True, help="已逐帧目视复核的成片哈希")
-    parser.add_argument("--notes", required=True, help="记录蓝发前半段、无大头、接缝、贴图和对比片检查")
+    parser.add_argument("--notes", required=True, help="记录全片蓝发回切、无大头、接缝、贴图和对比片检查")
+    parser.add_argument("--cut-notes", required=True,
+                        help="逐帧对照原片，确认闪切完整、回切蓝发。逐项注明疑点帧如 f193 及核实依据")
     parser.add_argument("--visual-pass", required=True, action="store_true",
                         help="已目视确认以上项目全部通过")
     args = parser.parse_args()
@@ -79,7 +92,7 @@ def main():
     if not job:
         parser.error("未找到任务")
     try:
-        for path in deliver(root, job, args.visual_sha256, args.notes):
+        for path in deliver(root, job, args.visual_sha256, args.notes, cut_notes=args.cut_notes):
             print(path)
     except (ValueError, KeyError, OSError) as e:
         parser.error(str(e))

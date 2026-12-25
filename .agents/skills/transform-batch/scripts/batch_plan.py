@@ -149,7 +149,7 @@ def to_spec(plan: dict) -> dict:
         **{k: plan[k] for k in ("segments", "exclude_frames", "verified_generated", "review_masks",
                                 "restore", "audio_reference", "inputs", "original_face_free",
                                 "allow_short", "audio_offset", "a_max_src", "overlay",
-                                "output_size", "scale_flags")
+                                "output_size", "scale_flags", "post_looks")
            if k in plan},
         "task_type": plan.get("task_type"),
         "variant": plan.get("variant"),

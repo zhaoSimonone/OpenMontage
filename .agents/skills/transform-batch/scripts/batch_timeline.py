@@ -25,13 +25,7 @@ def rate(video):
 
 
 def face_free_ranges(spec, n):
-    """输出帧区间里，已核实为「原片不露脸」的片段（闭区间）。
-
-    硬规则 10 的补充：前半段只能用生成蓝发素材，唯一例外是原片本身不露脸的片段
-    （例如只有手臂/衣物/道具的脱衣、过场、进度动画）。这类片段保留原片不会泄漏
-    原片人物身份，所以允许留在前半段。必须显式声明区间并留下核实依据，
-    机器只能给警告，最终由人看 QA 图确认。
-    """
+    """显式核实的不露脸原片区间，与变装后造型分开记录。"""
     items = spec.get("original_face_free") or []
     if not isinstance(items, list):
         raise ValueError("original_face_free 应为区间数组")
@@ -50,6 +44,52 @@ def face_free_ranges(spec, n):
         if next_start < prev_end:
             raise ValueError("original_face_free 区间互相重叠")
     return ranges
+
+
+def reference_start(spec, video):
+    """原片中与输出 f0 对齐的帧。仅显式裁短的任务可偏移。"""
+    if not spec.get("allow_short"):
+        return 0
+    if spec["back"]["source"] == spec["base"]:
+        return spec["back"]["start"] - spec["cut_frame"]
+    return round(spec["audio_offset"] * rate(video))
+
+
+def validate_looks(spec, spans, video, length):
+    """POST 窗口独立于剪辑映射，按原片对齐后的输出帧号声明。"""
+    looks = spec.get("post_looks")
+    if not isinstance(looks, list):
+        raise ValueError("请逐帧核对原片并填写 post_looks，无变装填 []")
+    offset = reference_start(spec, video)
+    if offset < 0 or offset + length > video["frames"]:
+        raise ValueError("原片对照区间越界")
+    expected = [None] * length
+    face_free = face_free_ranges(spec, length)
+    for lo, hi in face_free:
+        expected[lo:hi] = ["face_free"] * (hi - lo)
+    for item in looks:
+        if not isinstance(item, dict) or item.get("source") not in ("original", "generated"):
+            raise ValueError("post_looks 需指定 original 或 generated")
+        lo, last = item.get("first"), item.get("last")
+        if type(lo) is not int or type(last) is not int or not 0 <= lo <= last < length:
+            raise ValueError(f"post_looks 区间非法: {item}")
+        if not isinstance(item.get("evidence"), str) or not item["evidence"].strip():
+            raise ValueError("post_looks 需记录造型与切入、切出依据")
+        if any(expected[lo:last+1]):
+            raise ValueError("post_looks 与其他造型或不露脸区间重叠")
+        expected[lo:last+1] = [item["source"]] * (last + 1 - lo)
+    for pos, path, indices in spans:
+        if path == spec["base"] and "face_free" in expected[pos:pos+len(indices)]:
+            if not any(a <= pos and pos + len(indices) <= b for a, b in face_free):
+                raise ValueError("原片不露脸段必须独立映射，不能跨越声明区间")
+        for frame, idx in enumerate(indices, pos):
+            if path == spec["base"]:
+                if expected[frame] not in ("original", "face_free"):
+                    raise ValueError(f"f{frame} 变装前或回切必须用生成蓝发，原片越界")
+                if idx != frame + offset:
+                    raise ValueError(f"f{frame} 原片错位，期望源帧 {frame + offset}，实际 {idx}")
+            elif expected[frame] == "original":
+                raise ValueError(f"f{frame} 缺失声明的原片变装后造型")
 
 
 def timeline(job, spec):
@@ -91,7 +131,6 @@ def timeline(job, spec):
         if (path not in inputs or inputs[path]["role"] not in ("derived", "unknown")
                 or not isinstance(evidence, str) or not evidence.strip()):
             raise ValueError("仅可为本任务 derived/unknown 素材记录非空的生成来源核实依据")
-    face_free = face_free_ranges(spec, n)
     spans, used, pos = [], {}, 0
     for seg in segments:
         path, start, count = seg["source"], seg["start"], seg["count"]
@@ -102,10 +141,6 @@ def timeline(job, spec):
         if not generated:
             if path != base["path"]:
                 raise ValueError(f"输出帧 {pos} 来源不合规，非生成素材只能是本任务原片")
-            if pos < (n + 1) // 2 and not any(a <= pos and pos + count <= b for a, b in face_free):
-                raise ValueError(
-                    f"输出帧 {pos} 来源不合规，前半段只能使用生成素材；"
-                    f"原片片段 [{pos}, {pos + count}) 需完整落在已声明的 original_face_free 区间内")
         sv = source["probe"]["video"]
         ratio = rate(sv) / rate(video)
         if "source_count" in seg:
@@ -155,6 +190,7 @@ def timeline(job, spec):
                     raise ValueError(
                         f"audio_offset={audio_offset} 与变装点错位（应为 {expect:.6f} 秒，"
                         f"原片帧 {bseg['start']} - 输出切点 {spec['cut_frame']}）")
+    validate_looks(spec, spans, video, pos)
     return spans
 
 

@@ -25,6 +25,8 @@ class ShelfTest(unittest.TestCase):
         self.batch = self.root / '_batch'
         (self.batch / 'one').mkdir(parents=True)
         self.job = {'job_id': 'one', 'status': 'delivered', 'folder': str(self.folder), 'delivered': [str(self.final), str(self.compare)], 'review': {'pass': True, 'sha256': shelf.digest(self.final), 'compare_sha256': shelf.digest(self.compare)}, 'visual': {'sha256': shelf.digest(self.final)}}
+        self.job['review']['cut_audit'] = {'paired_pages': ['paired_00000.jpg']}
+        self.job['visual'].update(original_cuts_checked=True, blue_returns_checked=True, cut_notes='checked')
         self.meta = {'name': '红色裙装', 'folder': '我的创作', 'tags': ['穿搭', '红裙', '变装'], 'characterName': '角色'}
         self.save()
 
@@ -34,7 +36,7 @@ class ShelfTest(unittest.TestCase):
 
     def test_offline_and_guards(self):
         self.assertEqual(shelf.main(['--root', str(self.root), '--job', 'one']), 0)
-        for section, key, value in [('review', 'pass', 1), ('review', 'sha256', 'bad'), ('review', 'compare_sha256', 'bad'), ('visual', 'sha256', 'bad')]:
+        for section, key, value in [('visual', 'blue_returns_checked', False), ('visual', 'original_cuts_checked', False), ('review', 'pass', 1), ('review', 'sha256', 'bad'), ('review', 'compare_sha256', 'bad'), ('visual', 'sha256', 'bad')]:
             old = self.job[section][key]
             self.job[section][key] = value
             self.save()

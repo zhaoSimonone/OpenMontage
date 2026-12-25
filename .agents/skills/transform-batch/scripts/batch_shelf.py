@@ -44,6 +44,10 @@ def validate(root, jid):
     sha = digest(final)
     if review.get('pass') is not True or review.get('sha256') != sha or visual.get('sha256') != sha:
         raise ValueError('final review or visual hash mismatch')
+    if (not (review.get('cut_audit') or {}).get('paired_pages')
+            or visual.get('original_cuts_checked') is not True
+            or visual.get('blue_returns_checked') is not True or not visual.get('cut_notes')):
+        raise ValueError('missing original cut and blue return review')
     if review.get('compare_sha256') != digest(compare):
         raise ValueError('comparison hash mismatch')
     items = read(batch / 'upload_manifest.json').get('items', [])

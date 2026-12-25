@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from batch_analyze import sheet
-from batch_timeline import timeline
+from batch_timeline import reference_start, timeline
 from om_batch_common import FFMPEG, FFPROBE, env_with_ffmpeg
 
 
@@ -21,6 +21,23 @@ def thumbnails(path, w, h):
                                     "-vf", vf, "-fps_mode", "passthrough", "-an",
                                     "-f", "rawvideo", "-"], env=env_with_ffmpeg())
     return np.frombuffer(data, np.uint8).reshape(-1, 160, 90, 3)
+
+
+def compare_cuts(original, actual, looks):
+    """不合并相邻峰值，单帧闪切的两个边界都要保留。"""
+    if len(original) != len(actual):
+        raise ValueError("原片对照缺帧")
+
+    def jumps(frames):
+        gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
+        return {i for i in range(1, len(gray)) if cv2.absdiff(gray[i], gray[i-1]).mean() > 18}
+
+    expected = {k for look in looks for k in (look["first"], look["last"] + 1)
+                if 0 < k < len(actual)}
+    before, after = jumps(original), jumps(actual)
+    return dict(original_jumps=sorted(before), jumps=sorted(after), look_edges=sorted(expected),
+                missing_candidates=sorted(before - after), extra_candidates=sorted(after - before),
+                weak_edges=sorted(expected - after), undeclared_jumps=sorted(before - expected))
 
 
 def audit(job, v, qa):
@@ -50,7 +67,12 @@ def audit(job, v, qa):
         if not (0 <= first < end <= n and 0 <= x < x+rw <= w and 0 <= y < y+rh <= h):
             raise ValueError("遮挡/贴图核对区域越界")
     scores = []
-    sources = {}
+    base = spec["base"]
+    video = next(i["probe"]["video"] for i in job["inputs"] if i["path"] == base)
+    offset = reference_start(spec, video)
+    sources = {base: thumbnails(base, w, h)}
+    original = sources[base][offset:offset+n]
+    comparison = compare_cuts(original, actual, spec["post_looks"])
     for pos, path, indices in spans:
         if path not in sources:
             sources[path] = thumbnails(path, w, h)
@@ -69,8 +91,6 @@ def audit(job, v, qa):
                 tx0, tx1 = ox*90//w, ((ox+sw)*90+w-1)//w
                 ov_info["mad"].append(round(float(delta[ty0:ty1, tx0:tx1].mean()), 3))
     gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in actual]
-    # A frame may be a flash or a planned cut. Flag it for inspection, never auto-approve faces.
-    jumps = [i for i in range(1, n) if cv2.absdiff(gray[i], gray[i-1]).mean() > 18]
     close = []
     if hasattr(cv2, "data"):
         detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
@@ -86,11 +106,17 @@ def audit(job, v, qa):
         if hits:
             face_free_alert.append({"range": [item["first"], item["last"]], "frames": hits})
     qa.mkdir(parents=True, exist_ok=True)
-    pages = []
+    pages, paired = [], []
     for i in range(0, n, 60):
         page = qa / f"all_{i:05d}.jpg"
         sheet(list(enumerate(actual[i:i+60], i)), page, cols=10, tile_w=108)
         pages.append(str(page))
+        pair = qa / f"paired_{i:05d}.jpg"
+        sheet([(k, np.hstack((original[k], actual[k]))) for k in range(i, min(i+60, n))],
+              pair, cols=5, tile_w=216)
+        if not pair.is_file() or not pair.stat().st_size:
+            raise ValueError(f"原片对照图写入失败: {pair}")
+        paired.append(str(pair))
     overlay_stats = None
     if ov_info is not None:
         mads = ov_info["mad"]
@@ -98,7 +124,8 @@ def audit(job, v, qa):
                          "min_mad": min(mads) if mads else None,
                          "mean_mad": round(float(np.mean(mads)), 3) if mads else None}
     return dict(mad=scores, suspect=[i for i, m in enumerate(scores) if m > 5],
-                cuts=[p for p, _, _ in spans[1:]], jumps=jumps, close_candidates=close,
+                cuts=[p for p, _, _ in spans[1:]], close_candidates=close,
+                **comparison, reference_start=offset, paired_pages=paired,
                 face_free_alert=face_free_alert, pages=pages, frames=n, overlay=overlay_stats)
 
 

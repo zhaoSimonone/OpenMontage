@@ -157,6 +157,9 @@ def review_job(root: Path, job: dict) -> dict:
     res["timeline"] = stats
     check("逐帧来源（排除已声明区域）", not stats["suspect"],
           f"最大通道平均差 {max(stats['mad'])}，异常帧 {stats['suspect'][:20]}")
+    res["notes"].append(
+        f"逐帧对照 paired 图版（左原片右成片），原片强跳变在成片中未检出 {stats['missing_candidates']}，"
+        f"原片未列入造型边界 {stats['undeclared_jumps']}，新增跳变 {stats['extra_candidates']}，声明边界弱变化 {stats['weak_edges']}。逐项核实后才能交付。")
     ov = spec.get("overlay")
     if isinstance(ov, dict) and ov.get("file"):
         o = stats.get("overlay") or {}
@@ -182,7 +185,8 @@ def review_job(root: Path, job: dict) -> dict:
         idxs = [0, n // 2, n - 1]
         if isinstance(C, int) and 0 < C < n:
             idxs = [0, max(0, C - 1), C, min(n - 1, C + 1), n // 2, n - 1]
-        for point in stats["cuts"] + [(n+1)//2]:
+        for point in sorted(set(stats["cuts"] + stats["look_edges"] + stats["missing_candidates"]
+                                + stats["extra_candidates"] + stats["undeclared_jumps"] + [(n+1)//2])):
             idxs.extend(i for i in (point-1, point, point+1) if 0 <= i < n)
         got = grab_frames(final, sorted(set(idxs)), jdir / "qa" / "tmp", "review", scale_h=480)
         check("验收卡完整", len(got) == len(set(idxs)), f"{len(got)} 帧")
@@ -204,6 +208,8 @@ def review_job(root: Path, job: dict) -> dict:
     res["reviewed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     (jdir / "review.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
     job["review"] = {k: res[k] for k in ("pass", "sha256", "compare_sha256", "reviewed_at")}
+    job["review"]["cut_audit"] = {k: stats[k] for k in (
+        "frames", "look_edges", "undeclared_jumps", "missing_candidates", "extra_candidates", "weak_edges", "paired_pages")}
     job["review"]["card"] = res.get("review_card")
     if not res["pass"]:
         job["status"] = "hold"
