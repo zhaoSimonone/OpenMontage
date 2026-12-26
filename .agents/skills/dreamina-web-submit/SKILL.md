@@ -285,7 +285,7 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 - **19 号误评改判（必读，详见 qc-rubric §15）**：初检 97 通过；复核（4fps 密集抽帧＋逐帧 blue）发现 0–约1.25s 原片红棕发未替换、1.25–10.5s 蓝紫渐变非纯蓝、10.6–12.0s 末段回原片；`blue` 均值仅 0.024（合格成片 0.08–0.24 量级）却被忽略。已改判 **55 重新生成**。→ `qc_video.py` 已加 `blue_gate`（4fps）+ `dense_*.jpg`；`validate_results.py --qc-dir` 对「warn 且 ≥85 且无 `blue_gate_review`」报 WARN；评分前必须看 dense 图。
 - **重做沿用同 id 被看门狗静默跳过**：24、04 重做完但目录里旧 `video-<id>-output.mp4` 还在 → `collect_outputs` 当成已下载跳过。修复：改 `collect_outputs.py` 按 `downloaded/size` 判断并自动把旧片备份 `*.prev.mp4` 再下新片。手工补救：`dreamina-canvas resource download <rid> --project-id $PID --output <file> --format json`。
 - **终片拼接口径**：04 = 重做前段 0–3.933s + 首轮后段 3.933s–end（240 帧/10.0s）；20 = 20a 0–8.333s + 20b 0–2.533s（261 帧/10.875s）；09 = 仅前段 09a（后段修女 09b 20115 失败，用户政策接受仅前段）；24 = 前段重做 v2（9.09s）。首轮成片均备份为 `*.firstround.mp4`。评分 04=95、20=95、24=91、09=84。
-  - ⚠ **手工拼接/替换终片后必须回写 `<results-dir>/<id>.json` 的 `downloaded:true / size / sha256`（=终片文件）**：新版 `collect_outputs.py` 只有看到 `downloaded+size` 匹配才跳过，否则节点 success 时会把终片当旧片备份 `*.prev.mp4` 并用节点原片覆盖（2026-12-26 看门狗在下一次轮询即因此把 04 拼接终片覆盖成重做前段）。
+  - ⚠ **手工拼接/替换终片后必须回写 `<results-dir>/<id>.json` 的 `downloaded:true / size / sha256`（=终片文件）**：新版 `collect_outputs.py` 只有看到 `downloaded+size` 匹配才跳过，否则节点 success 时会把终片当旧片备份 `*.prev.mp4` 并用节点原片覆盖（2026-12-26 看门狗在下一次轮询即因此把 04 拼接终片覆盖成重做前段）。**手工干预（拼终片/替换文件/手动下载）前先停 watchdog（它每轮子进程都会重新执行 collect_outputs.py），回写 downloaded/size/sha256 后再重启 watchdog。**
 - **26 三次 20115**（原声 10s → 静音 10s → 分段 26a 前 5s）→ 分段重试无效，用户决定放弃，`qc_results/26.json` 记生成失败并停掉编排进程；09b（0.967s 修女段）20115 同样记失败。
 - **报告终态**：27 条记录 = 25 条出片（通过 16 / 有条件通过 8 / 重新生成 1[19]）+ 2 条生成失败（09b、26）。
 
