@@ -2,7 +2,7 @@
 """校验 /tmp/qc_results/*.json（逐任务质检结论）的字段、分项加总与处置建议一致性。
 
 用法:
-  python3 validate_results.py --results-dir /tmp/qc_results [--quiet]
+  python3 validate_results.py --results-dir /tmp/qc_results [--qc-dir /tmp/qc] [--quiet]
 
 检查项：
   1. 必填字段：id, folder, status, conclusion, recommendation；
@@ -10,7 +10,10 @@
   3. 已出片（已存在/已生成）必须有 scores：各子项不超过满分，维度分 = 子项之和（±0.05），
      total = 五个维度之和（±0.05）且 ≤100；
   4. recommendation 与总分档位一致：≥85 通过；75–84 有条件通过；60–74 返工；<60 重新生成；
-  5. issues 为列表（可为空），无则空列表。
+  5. issues 为列表（可为空），无则空列表；
+  6. （给了 --qc-dir 时）blue 硬门槛：metrics.json 的 blue_gate.warn=true（4fps 蓝发均值<0.06 或
+     出现 >=0.5s 低蓝窗口）却给了 total>=85，且结果 JSON 没有 blue_gate_review 复核记录 → WARN。
+     19 号 2026-12-26 误评 97 的教训：必须打开 dense_*.jpg 全片复核并写明 blue_gate_review。
 
 退出码：0 = 通过（可能有 warning）；1 = 有 error。make_report.py 也会调用同一校验并打印告警，不阻断出报告。
 """
@@ -55,7 +58,34 @@ def _num(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
 
-def validate_one(r):
+def _blue_gate_warning(r, qc_dir):
+    """blue_gate.warn 但给了 ≥85 且无 blue_gate_review → 返回 warning 文案。"""
+    if not qc_dir:
+        return None
+    if r.get("status") not in ("已存在", "已生成"):
+        return None
+    sc = r.get("scores") or {}
+    tv = sc.get("total", r.get("total"))
+    if not _num(tv) or tv < 85:
+        return None
+    mp = os.path.join(qc_dir, str(r.get("id")), "metrics.json")
+    if not os.path.exists(mp):
+        return None
+    try:
+        with open(mp, encoding="utf-8") as f:
+            m = json.load(f)
+    except Exception:
+        return None
+    gate = m.get("blue_gate") or {}
+    if not gate.get("warn"):
+        return None
+    if r.get("blue_gate_review"):
+        return None
+    return (f"{r.get('id')}: blue_gate.warn（{'; '.join(gate.get('reasons') or [])}）却给了 total={tv}≥85，"
+            f"且结果缺少 blue_gate_review —— 必须打开 dense_*.jpg 全片复核并写入复核记录后才可给通过")
+
+
+def validate_one(r, qc_dir=None):
     """返回 (errors, warnings) 字符串列表。"""
     errs, warns = [], []
     rid = r.get("id") or "(无 id)"
@@ -114,14 +144,17 @@ def validate_one(r):
         for k in ("video_file", "visual_quality", "motion_consistency", "prompt_execution"):
             if not r.get(k):
                 warns.append(f"{rid}: 建议补全字段 {k}")
+        gw = _blue_gate_warning(r, qc_dir)
+        if gw:
+            warns.append(gw)
     return errs, warns
 
 
-def validate_results(results):
-    """results: list[dict] -> (errors, warnings)"""
+def validate_results(results, qc_dir=None):
+    """results: list[dict] -> (errors, warnings)；qc_dir 给了则同时检查 blue_gate 复核记录。"""
     errs, warns, seen = [], [], {}
     for r in results:
-        e, w = validate_one(r)
+        e, w = validate_one(r, qc_dir=qc_dir)
         errs += e
         warns += w
         rid = r.get("id")
@@ -142,13 +175,14 @@ def load_results(results_dir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-dir", default="/tmp/qc_results")
+    ap.add_argument("--qc-dir", default=None, help="提供后检查 blue_gate 复核记录（有 metrics.json 时）")
     ap.add_argument("--quiet", action="store_true", help="只打印问题，不打印 OK 汇总")
     a = ap.parse_args()
     if not os.path.isdir(a.results_dir):
         print(f"[validate] 结果目录不存在: {a.results_dir}", file=sys.stderr)
         sys.exit(1)
     results = load_results(a.results_dir)
-    errs, warns = validate_results(results)
+    errs, warns = validate_results(results, qc_dir=a.qc_dir)
     for w in warns:
         print(f"[validate][WARN] {w}", file=sys.stderr)
     for e in errs:

@@ -41,8 +41,9 @@ description: 即梦（Dreamina）画布网页端「0积分畅用」提交与质�
 - 分段拼接成片质检见 qc-rubric §14；仅前段/分段拼接成片结论必须写明覆盖范围、待用户确认。
 
 ### E. 质检与交付
-- 每条必看：`sheet_out.jpg`、`sheet_cmp.jpg`、`heads.jpg`、`corners.jpg`；清理类/边界用 0.1–0.2s 密抽（0.5s 网格会漏灰块/气泡/乱码/标题残留）；蓝发判定不只看 blue 均值（紫/夜背景会虚高），要逐段 heads 目检＋分段占比。
-- 按 `references/qc-rubric.md` 评分：≥85 通过、75–84 有条件通过、60–74 返工、<60 或致命项（蓝发<50%/脸崩/服装错/时长偏差>1s/时间轴断裂/核心动作未执行）封顶 59。写 `qc_results/<id>.json`、`validate_results.py` 0 errors 0 warnings、刷新 `qc-report.html`（进度与收尾都要刷）。
+- 每条必看：`sheet_out.jpg`、`sheet_cmp.jpg`、`heads.jpg`、`corners.jpg`、`dense_*.jpg`（4fps 全片密集抽帧）；清理类/边界用 0.1–0.2s 密抽（0.5s 网格会漏灰块/气泡/乱码/标题残留）；蓝发判定不只看 blue 均值（紫/夜背景会虚高，蓝紫渐变/暗光浅蓝会偏低），要逐段 heads 目检＋分段占比。
+- **蓝发硬门槛（2026-12-26 19 号误评 97→改判 55 教训，必做）**：`qc_video.py` 会在 `metrics.json` 写 `blue_gate`（4fps blue 占比）；`mean<0.06` 或出现连续 ≥0.5s 的 blue<0.02 窗口 → `blue_gate.warn=true`。此时**必须打开 `dense_XX-YYs.jpg` 逐格复核**（不得只凭 8 点 sheet 目检就下结论），逐段写清原片未替换/非纯蓝/正常区间，并在结果 JSON 写 `blue_gate_review`；`validate_results.py --qc-dir /tmp/qc` 会对「warn 且 ≥85 且缺复核记录」报 WARN。详见 `references/qc-rubric.md` §15。
+- 按 `references/qc-rubric.md` 评分：≥85 通过、75–84 有条件通过、60–74 返工、<60 或致命项（蓝发<50%/脸崩/服装错/时长偏差>1s/时间轴断裂/核心动作未执行/原片片段残留）封顶 59。写 `qc_results/<id>.json`、`validate_results.py --qc-dir /tmp/qc` 0 errors 0 warnings、刷新 `qc-report.html`（进度与收尾都要刷）。
 - 重做前归档旧轮 `score/qc/成片` 并改名旧节点；失败/旧轮目录可回溯（如 `/tmp/submit_results_<batch>_archive/`）。不擅自 git commit（用户确认后只提交本批相关文件）。
 - 音频不评；成片自带「AI生成」水印属预期不扣分；其它平台水印/新增文字才扣分。
 
@@ -152,7 +153,8 @@ python3 scripts/validate_results.py --results-dir /tmp/qc_results          # 校
 python3 scripts/make_report.py --results-dir /tmp/qc_results --qc-dir /tmp/qc --root <task_root>
 ```
 
-`qc_video.py` 产出 `metrics.json` + 4 张拼图；人工/多模态按 `references/qc-rubric.md` 评分后把结论写入 `/tmp/qc_results/<id>.json`（字段见 HANDOFF.md），`make_report.py` 汇总为 `<task_root>/qc-report.html`（内部也会先跑一遍 `validate_results.validate_results` 打印告警，不阻断出报告）。`recommendation` 允许带备注（如 `通过（建议备注：…）`），报告按前缀识别徽章与档位。
+`qc_video.py` 产出 `metrics.json`（含 `blue_gate`）＋ `sheet_out.jpg` / `sheet_cmp.jpg` / `heads.jpg` / `corners.jpg` ＋ **`dense_XX-YYs.jpg`（4fps 全片密集抽帧，每张 6s，8x3 格，最多 12 张）**；人工/多模态按 `references/qc-rubric.md` 评分后把结论写入 `/tmp/qc_results/<id>.json`（字段见 HANDOFF.md），`make_report.py` 汇总为 `<task_root>/qc-report.html`（内部也会先跑一遍 `validate_results.validate_results` 打印告警，不阻断出报告）。`recommendation` 允许带备注（如 `通过（建议备注：…）`），报告按前缀识别徽章与档位。
+- **`blue_gate.warn=true` 的条目**：必须看 `dense_*.jpg` 复核并在结果 JSON 写 `blue_gate_review`（否则 `validate_results.py --qc-dir /tmp/qc` 对 ≥85 条目报 WARN）；规则见 qc-rubric §15。
 
 ### 3.5 重做（重新生成 / redo）与生成失败处置
 
@@ -182,7 +184,7 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 
 踩坑与约定（全部来自 1219 实践）：
 - `run_batch.py` 只要 `<results-dir>/<id>.json` 存在就打印 `skip <id>: already submitted` 并直接 `ALL DONE`——旧提交记录被归档前，重做不会提交。
-- `collect_outputs.py` 遇到任务目录已有 `video-<id>-output.mp4`（>100KB）不会覆盖——旧成片必须先移走，否则新片下不来。
+- `collect_outputs.py` 旧逻辑遇到任务目录已有 `video-<id>-output.mp4`（>100KB）就跳过（重做若沿用同 id 会静默不下新片：2026-12-26 的 04、24 都被跳过）。**已修复**：现在只有「结果 JSON 的 `downloaded=true` 且 `size` 与本地文件一致」才 skip；否则节点 success 时先把旧成片备份为 `video-<id>-output.prev.mp4` 再下载新片（若此前已手工搬走旧片则照旧）。重做仍建议用 `prep_redo.py` 归档。
 - `watchdog.py` 只在 `<qc-dir>/<id>/metrics.json` 不存在时才跑 QC——旧 `qc/<id>/` 必须归档，才会对新片重跑。
 - 归档约定（`prep_redo.py` 自动生成）：`<results-dir>_archive/<tag>_<id>/{<id>.json, qc_<id>.json}`、`<qc-dir>_archive/<id>_<tag>/`、`<results-dir>_archive/videos/video-<id>-output-<tag>.mp4`。
 - 归档后 `validate_results.py` 的任务数会暂时少一条（N-1，属正常），新评分写入后恢复 N；`watchdog` 会同步把报告刷新为 N-1 再回到 N。
@@ -278,6 +280,15 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 - **Seedance 2.0 mini 支持**：`submit_task.py` 已加 `--model seedance_2.0_mini` 与 `set_model()`（点底栏模型名 → 搜索框输入 2.0 Mini → 选「即梦 Seedance 2.0 mini」→ CLI 校验 `generation.model=seedance_2.0_mini`）；Mini 底栏多「免积分」徽章会把时长挤到右侧 `>` 折叠区，`set_duration()` 已加「无时长文本时点 全能参 右侧 +42pt 的箭头展开再设时长」；Mini 同样有「0积分畅用」ON（credits=0，预计到 12-30）。注意：整片 20115 后用 Mini 也可能 20115（06 全片 Mini 17:23 20115，前段 9s 重试成功）。
 - **2 芯片短提示词的 @ 芯片插入不稳**：连续 3 次在第二个芯片失败（图片1→视频1 时卡在视频1，调换后卡在图片1）；把 **@视频1 放前面、@图片1 放后面** 后 s2–s5 均一次成功（s2 第一次仍 flaky，第 2 次成功）。提交分段用编排脚本（仅 3 次 GUI 重试，失败节点改名 `废弃-04sN-cK`）。
 
+### 3.12 1225 第一批（26 条，2026-12-26；19 号误评改判 + 分段重做/拼接 + 同 id 被跳过）
+
+- **19 号误评改判（必读，详见 qc-rubric §15）**：初检 97 通过；复核（4fps 密集抽帧＋逐帧 blue）发现 0–约1.25s 原片红棕发未替换、1.25–10.5s 蓝紫渐变非纯蓝、10.6–12.0s 末段回原片；`blue` 均值仅 0.024（合格成片 0.08–0.24 量级）却被忽略。已改判 **55 重新生成**。→ `qc_video.py` 已加 `blue_gate`（4fps）+ `dense_*.jpg`；`validate_results.py --qc-dir` 对「warn 且 ≥85 且无 `blue_gate_review`」报 WARN；评分前必须看 dense 图。
+- **重做沿用同 id 被看门狗静默跳过**：24、04 重做完但目录里旧 `video-<id>-output.mp4` 还在 → `collect_outputs` 当成已下载跳过。修复：改 `collect_outputs.py` 按 `downloaded/size` 判断并自动把旧片备份 `*.prev.mp4` 再下新片。手工补救：`dreamina-canvas resource download <rid> --project-id $PID --output <file> --format json`。
+- **终片拼接口径**：04 = 重做前段 0–3.933s + 首轮后段 3.933s–end（240 帧/10.0s）；20 = 20a 0–8.333s + 20b 0–2.533s（261 帧/10.875s）；09 = 仅前段 09a（后段修女 09b 20115 失败，用户政策接受仅前段）；24 = 前段重做 v2（9.09s）。首轮成片均备份为 `*.firstround.mp4`。评分 04=95、20=95、24=91、09=84。
+  - ⚠ **手工拼接/替换终片后必须回写 `<results-dir>/<id>.json` 的 `downloaded:true / size / sha256`（=终片文件）**：新版 `collect_outputs.py` 只有看到 `downloaded+size` 匹配才跳过，否则节点 success 时会把终片当旧片备份 `*.prev.mp4` 并用节点原片覆盖（2026-12-26 看门狗在下一次轮询即因此把 04 拼接终片覆盖成重做前段）。
+- **26 三次 20115**（原声 10s → 静音 10s → 分段 26a 前 5s）→ 分段重试无效，用户决定放弃，`qc_results/26.json` 记生成失败并停掉编排进程；09b（0.967s 修女段）20115 同样记失败。
+- **报告终态**：27 条记录 = 25 条出片（通过 16 / 有条件通过 8 / 重新生成 1[19]）+ 2 条生成失败（09b、26）。
+
 ## 4. 常见问题与注意事项（速查）
 
 | 现象 | 原因 | 解决 |
@@ -337,6 +348,9 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
 | 单条生成超 30 分钟仍未出片 | 排队/模型波动（07 实测 34 分钟成功） | 先 `node ls` 确认仍 `running` 再等；不要提前判失败或重提 |
 | 新画布 `node ls` 一堆空节点 `废弃-xx-cN` | 每次 GUI 失败都会新建节点 | 空草稿统一 `废弃-<id>-cN`（避开 TOAST_KEYS），成片 `视频NN`；不影响 0 积分 |
 | 同源多套换装自动 timeline 全失效（corr≈0、jumps 全误报） | 外观全变导致 2fps 灰度相关失效 | 用 `scripts/qc_pairs.py` 出 0.4s 同刻 paired 网格 + 0.1s 密集边界逐拍目检 |
+
+| 评分给了高分但成片其实「非纯蓝/夹杂原片片段」（19 号 2026-12-26 误评 97） | 只看 8 点 sheet 目检、没核对 metrics 里的 `blue` 均值（0.024 明显偏低）、没看全片密集帧 | `qc_video.py` 已输出 `blue_gate`（4fps：mean<0.06 或 ≥0.5s 低蓝窗口 → warn）与 `dense_*.jpg`；warn 时**必须**逐格看 dense 图并在结果 JSON 写 `blue_gate_review`；`validate_results.py --qc-dir /tmp/qc` 会对「warn+≥85+无复核」报 WARN（qc-rubric §15） |
+| 重做沿用同 id，看门狗不下载新片/还是旧成片 | 旧 `video-<id>-output.mp4` 存在时 collect_outputs 误判已下载 | 已修 `collect_outputs.py`：仅当结果 JSON `downloaded=true 且 size 匹配` 才跳过，否则节点 success 时把旧片备份 `*.prev.mp4` 再下新片（见 §3.5、§3.12） |
 
 更多 GUI 细节（OCR 裁剪放大、坐标换算、按键码、弹窗偏移等）见 `references/gui-playbook.md`；评分标准见 `references/qc-rubric.md`。
 持续维护：遇到新卡点先解决，再把「现象/原因/解决」补进上表与 gui-playbook。

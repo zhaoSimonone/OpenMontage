@@ -9,6 +9,9 @@
   <out-dir>/sheet_cmp.jpg 成片/原片（按映射时间）左右对比接触表
   <out-dir>/heads.jpg     成片头部裁剪（检查发色/妆造/换脸）
   <out-dir>/corners.jpg   成片四角/底部裁剪（检查 AI生成 水印、异常叠层）
+  <out-dir>/dense_XX-YYs.jpg 4fps 全片密集抽帧（每张 6s，8x3 格；蓝发/原片残留复核用）
+  metrics.json 的 blue_gate：4fps 蓝发占比硬门槛（mean<0.06 或出现 >=0.5s 低蓝窗口 → warn=true，
+  评分前必须打开 dense_*.jpg 复核并在 qc_results 里写 blue_gate_review；见 qc-rubric §15）
 质检口径：不评价音频（音轨仅记录存在性，不卡点）。
 """
 import argparse
@@ -247,6 +250,56 @@ def main():
             sb.append(float(((b > r * 1.15) & (b > g * 1.05) & ((mx - mn) > 15)).mean()))
         M["src_blue_mean"] = round(float(np.mean(sb)), 4) if sb else None
 
+    # ---------- 蓝发硬门槛：4fps 全片密集采样（2026-12-26 19 号误评教训） ----------
+    # 2fps 的 blue 均值可能被蓝紫发/背景/灯光抬高或掩盖短暂原片段；再按 4fps 逐帧算 blue 占比，
+    # 只要 mean<0.06 或存在连续 >=0.5s 的 blue<0.02 窗口 → blue_gate.warn=True，
+    # 评分前必须打开 dense_*.jpg 密集抽帧目检并在结果 JSON 写 blue_gate_review。
+    rg = raw(out_file, 4, 60, 106, "rgb24", 3).reshape(-1, 106, 60, 3)
+    gser = []
+    for fr in rg:
+        r_, g_, b_ = fr[..., 0], fr[..., 1], fr[..., 2]
+        mx_, mn_ = fr.max(axis=-1), fr.min(axis=-1)
+        gser.append(float(((b_ > r_ * 1.15) & (b_ > g_ * 1.05) & ((mx_ - mn_) > 15)).mean()))
+    if gser:
+        gmean = float(np.mean(gser))
+        low = [i for i, v in enumerate(gser) if v < 0.02]
+        low_runs = []
+        if low:
+            st_ = pr_ = low[0]
+            for i in low[1:]:
+                if i == pr_ + 1:
+                    pr_ = i
+                else:
+                    if (pr_ - st_ + 1) / 4.0 >= 0.5:
+                        low_runs.append([round(st_ / 4.0, 2), round((pr_ + 1) / 4.0, 2)])
+                    st_ = pr_ = i
+            if (pr_ - st_ + 1) / 4.0 >= 0.5:
+                low_runs.append([round(st_ / 4.0, 2), round((pr_ + 1) / 4.0, 2)])
+        reasons = []
+        if gmean < 0.06:
+            reasons.append(f"blue 4fps 均值 {gmean:.3f} < 0.06")
+        if low_runs:
+            reasons.append(f"连续低蓝窗口(>=0.5s) {low_runs}")
+        M["blue_gate"] = {
+            "fps": 4, "mean": round(gmean, 4), "min": round(min(gser), 4), "max": round(max(gser), 4),
+            "low_windows": low_runs, "warn": bool(reasons),
+            "thresholds": {"mean_min": 0.06, "low": 0.02, "window_s": 0.5},
+            "reasons": reasons,
+            "action": "warn=true 时：必须打开 dense_*.jpg 全片密集复核，并在 qc_results 写 blue_gate_review",
+        }
+    # 密集抽帧图：4fps，每张 6s（8x3 格），最多 12 张（72s）
+    dense_names = []
+    nseg = min(12, int(math.ceil(out_dur / 6.0))) if out_dur and out_dur > 0 else 0
+    for k in range(nseg):
+        nm = f"dense_{int(k * 6):02d}-{int(k * 6 + 6):02d}s.jpg"
+        pth = os.path.join(a.out_dir, nm)
+        run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(k * 6), "-t", "6", "-i", out_file,
+             "-vf", "fps=4,scale=170:-1,tile=8x3", "-frames:v", "1", pth])
+        if os.path.exists(pth):
+            dense_names.append(nm)
+    if dense_names:
+        M["dense"] = {"fps": 4, "sheet_seconds": 6, "sheets": dense_names}
+
     # ---------- 清晰度 ----------
     sh = sharpness(out_file, [out_dur * f for f in (0.15, 0.35, 0.55, 0.75, 0.9)])
     if sh:
@@ -322,6 +375,10 @@ def main():
     print("cuts:", {k: cuts.get(k) for k in ("out_peaks", "missing_strong_cuts", "freeze_frac", "src_freeze_frac")})
     print("blue:", {k: M.get("blue", {}).get(k) for k in ("first_half_mean", "second_half_mean", "min", "max")},
           "src:", M.get("src_blue_mean"))
+    if M.get("blue_gate"):
+        _g = M["blue_gate"]
+        print("blue_gate:", {"warn": _g.get("warn"), "mean": _g.get("mean"),
+                             "low_windows": _g.get("low_windows"), "reasons": _g.get("reasons")})
     print("sharpness:", M.get("sharpness"))
 
 

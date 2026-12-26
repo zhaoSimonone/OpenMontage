@@ -82,7 +82,7 @@ def one_pass(a, state):
     # 3) 评分 JSON 变化 → 校验 + 刷新报告
     sig = _sig(a.qc_results_dir)
     if sig and sig != state.get("report_sig"):
-        vr = _run("validate_results.py", "--results-dir", a.qc_results_dir, "--quiet")
+        vr = _run("validate_results.py", "--results-dir", a.qc_results_dir, "--qc-dir", a.qc_dir, "--quiet")
         for line in (vr.stderr or "").splitlines():
             if line.strip():
                 print(now(), line.strip(), flush=True)

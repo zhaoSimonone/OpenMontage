@@ -92,7 +92,7 @@ def main():
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from validate_results import validate_results
-        errs, warns = validate_results(results)
+        errs, warns = validate_results(results, qc_dir=a.qc_dir)
         for w in warns:
             print(f"[validate][WARN] {w}", file=sys.stderr)
         for e in errs:
