@@ -309,6 +309,7 @@ nohup python3 run_batch.py --tasks /tmp/tasks_<batch>_redo4.json \
   - macOS 重启清空 `/tmp`。重启前把现场复制到 `ROOT/.prep_<batch>/state_restart_<HHMM>/`：tasks json、prep 脚本、`submit_results_*`、`qc_results_*`、`qc_*`、`logs_*`、`/tmp/dreamina-gui`（GUI 二进制）、`submit_task_mini.py`、剪映 /tmp 材料；写 `RESTART_STATE.md` + `resume_after_reboot.sh`（还原 /tmp → 修 ffmpeg/ffprobe 软链 → `open -a "Google Chrome" <canvas url>` → 启 watchdog → 启 `runner_resume.py`）。
   - 云端生成不受重启影响（30b 重启期间 success）；重启后 `runner_resume` 先按 `submit_results/<id>.json` 的 nodeId 查状态：success 跳过（watchdog 下载+QC）、failed 归档、running 等待，再走后续队列。
   - 重启后首提交可能连遇「全能参锚点找不到/芯片插不上」，重试 2–3 次即恢复；不要因 1 次失败判失效。
+- **整段生成/分段拼接成片：全片不得有原人物残留（2026-12-28 用户指示，1227-13 案例）**：交付前必须逐帧检查拼接/变装边界前后（±0.5s）并全片抽帧——任何一帧出现原发色/原脸/原人物即不可交付，必须重剪。1227-13 教训：原片人物首次可见实为 **f161（5.367s）**（手部展示/卡通 Loading → 原金发人物），按 README 约值取 f168（5.6s）切段，导致原片 f161–167 共 7 帧原金发人物残留在 13 终片里；修正=前段截止到「最后一个无人物帧」f160（`end_frame=161`），蓝色人物段由 35f 延长为 42f（从 13a 取 1.4s）保持总 203 帧/6.767s 等长，重跑 QC、更新 sha256/评分，旧版备份 `*.residue.prev.mp4`。**前段保留原片的边界必须用逐帧/0.1s 抽帧核准「最后无人物帧+1」**，不要用估算或 README 约值。
 - **拼接/评分补充**：分段拼接终片（22/16/29/32）= 各生成段 `trim=end=<源段秒>`+`fps=30` → concat → `-r 30 -frames:v <源总帧数>` → `-an` h264；拼后 `freeze_frac` 偏高不扣 E2（§14）；归档旧失败占位到 `qc_results_<batch>_archive/`。1226 终态：主队列 28 成功（评分待补）；16=90、29=94、32=93；22 成片 8.60s 待评分；18a 待裁；24 仅前段 24a；14→14c1–14c5、30→30a2 重做中。
 
 ## 4. 常见问题与注意事项（速查）
