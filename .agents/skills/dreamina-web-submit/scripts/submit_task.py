@@ -805,7 +805,7 @@ def _clean_ref_ocr(text):
     return re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", str(text or "").strip())
 
 
-def insert_mention(name, tries=4):
+def insert_mention(name, tries=6):
     """点击 @ 引用弹层里的候选行。
 
     1220 经验：弹层里「视频1」的 TextOCR 置信度常只有 0.3（旧阈值 >=0.5 会连续失败），
