@@ -205,6 +205,102 @@ def mad(a, b):
     return total / (len(a) * 4096)
 
 
+MAX_CANDIDATES = 3
+CACHE_DIRNAME = 'shelf-frame-cache'
+FRAME_BYTES = 64 * 64
+
+
+def candidate_rank(asset, character, dur):
+    """Rank a comparable asset; None means it is not a candidate.
+
+    Same character AND near/unknown duration ranks first, then near duration,
+    then same character, then unknown-duration assets. Lower rank tuple wins.
+    """
+    remote_dur = asset.get('durationSeconds')
+    try:
+        diff = abs(float(remote_dur) - dur)
+    except (TypeError, ValueError):
+        diff = None
+    same_character = asset.get('characterName') == character
+    near = diff is not None and diff < 0.04
+    if not (same_character or near or diff is None):
+        return None
+    if same_character and (near or diff is None):
+        tier = 0
+    elif near:
+        tier = 1
+    elif same_character:
+        tier = 2
+    else:
+        tier = 3
+    return (tier, diff if diff is not None else float('inf'), str(asset.get('id') or ''))
+
+
+def select_candidates(assets, meta, dur, limit=MAX_CANDIDATES):
+    ranked = []
+    seen = set()
+    for asset in assets:
+        content_type = asset.get('contentType')
+        if content_type and not str(content_type).startswith('video/'):
+            continue
+        asset_id = asset.get('id')
+        if asset_id is not None:
+            if asset_id in seen:
+                continue
+            seen.add(asset_id)
+        rank = candidate_rank(asset, meta['characterName'], dur)
+        if rank is not None:
+            ranked.append((rank, asset))
+    ranked.sort(key=lambda pair: pair[0])
+    return [asset for _, asset in ranked[:max(0, limit)]]
+
+
+def cache_path(root, asset):
+    identity = ':'.join(str(asset.get(key, '')) for key in ('id', 'sha256', 'sizeBytes', 'durationSeconds'))
+    tag = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
+    safe_id = str(asset.get('id') or 'unknown').replace('/', '_')
+    return root / '_batch' / CACHE_DIRNAME / f'{safe_id}-{tag}.bin'
+
+
+def read_cached_frames(path):
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not raw or len(raw) % FRAME_BYTES:
+        return None
+    return [raw[i:i + FRAME_BYTES] for i in range(0, len(raw), FRAME_BYTES)]
+
+
+def write_cached_frames(path, items):
+    payload = b''.join(items)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            temp = Path(f.name)
+            try:
+                f.write(payload)
+            except BaseException:
+                temp.unlink(missing_ok=True)
+                raise
+        temp.replace(path)
+    except OSError:
+        pass  # Cache writes are best-effort and must not block upload.
+
+
+def candidate_frames(root, asset, client, tmp):
+    cache = cache_path(root, asset)
+    cached = read_cached_frames(cache)
+    if cached is not None:
+        return cached
+    dest = Path(tmp) / 'candidate'
+    url, _ = client.download_url(asset['id'])
+    client.download(url, dest)
+    decoded = frames(dest)
+    write_cached_frames(cache, decoded)
+    return decoded
+
+
 def verify(asset, meta, sha, size):
     if not asset.get('id'):
         raise ValueError('remote asset has no id')
@@ -217,7 +313,7 @@ def verify(asset, meta, sha, size):
         raise ValueError('remote hash or size mismatch')
 
 
-def upload(root, jid, final, compare, sha, meta, client):
+def upload(root, jid, final, compare, sha, meta, client, visual_dedupe=False):
     path = root / '_batch' / 'uploaded_assets.json'
     data = read(path) if path.exists() else {'assets': []}
     if not isinstance(data.get('assets'), list) or any(not isinstance(r, dict) for r in data['assets']):
@@ -225,36 +321,23 @@ def upload(root, jid, final, compare, sha, meta, client):
     client.ensure_login()
     if client.find_existing([sha]):
         raise ValueError('exact hash already exists; stopped')
-    dur = duration(final)
-    candidates = []
-    for asset in client.list_assets(folder='我的创作'):
-        content_type = asset.get('contentType')
-        if content_type and not str(content_type).startswith('video/'):
-            continue
-        remote_dur = asset.get('durationSeconds')
-        try:
-            near = abs(float(remote_dur) - dur) < 0.04
-        except (TypeError, ValueError):
-            near = True  # Missing duration must not silently bypass comparison.
-        if asset.get('characterName') == meta['characterName'] or near:
-            candidates.append(asset)
-    if candidates:
-        reference = frames(final)
-        with tempfile.TemporaryDirectory() as tmp:
-            for asset in candidates:
-                if not asset.get('id'):
-                    raise ValueError('candidate has no id')
-                dest = Path(tmp) / 'candidate'
-                url, _ = client.download_url(asset['id'])
-                client.download(url, dest)
-                cand = frames(dest)
-                score = mad(reference, cand)
-                if score < 3:
-                    # 多条成片共用同一前段素材时整体 MAD 会被前段拉低，尾部也必须足够像才算重复
-                    tail = max(1, len(reference) // 4)
-                    tail_score = mad(reference[-tail:], cand[-tail:])
-                    if tail_score < 3:
-                        raise ValueError(f"near duplicate: {asset['id']} MAD={score:.3f} tail={tail_score:.3f}")
+    if visual_dedupe:
+        dur = duration(final)
+        candidates = select_candidates(client.list_assets(folder='我的创作'), meta, dur)
+        if candidates:
+            reference = frames(final)
+            with tempfile.TemporaryDirectory() as tmp:
+                for asset in candidates:
+                    if not asset.get('id'):
+                        raise ValueError('candidate has no id')
+                    cand = candidate_frames(root, asset, client, tmp)
+                    score = mad(reference, cand)
+                    if score < 3:
+                        # 多条成片共用同一前段素材时整体 MAD 会被前段拉低，尾部也必须足够像才算重复
+                        tail = max(1, len(reference) // 4)
+                        tail_score = mad(reference[-tail:], cand[-tail:])
+                        if tail_score < 3:
+                            raise ValueError(f"near duplicate: {asset['id']} MAD={score:.3f} tail={tail_score:.3f}")
     # Recheck immediately before upload and before recording the receipt.
     if validate(root, jid) != (final, compare, sha, meta):
         raise ValueError('job or manifest changed during preflight')
@@ -358,6 +441,7 @@ def main(argv=None):
     mode.add_argument('--normalize-manifest', action='store_true', help='离线校验并写入整批标题前缀')
     parser.add_argument('--upload', action='store_true', help='authorized network preflight and upload')
     parser.add_argument('--replace', action='store_true', help='replace the existing AIGC asset file recorded in uploaded_assets.json instead of creating a new asset')
+    parser.add_argument('--visual-dedupe', action='store_true', help='opt in to downloading up to 3 candidate videos for visual duplicate comparison')
     parser.add_argument('--client-dir', type=Path, default=Path('/Users/macbook/Desktop/dev/code/aigc-workbench/skills/aigc-asset-upload/scripts'))
     args = parser.parse_args(argv)
     try:
@@ -376,7 +460,7 @@ def main(argv=None):
             if args.replace:
                 receipt = replace_asset(root, args.job, final, compare, sha, meta, client, MultipartBody, sniff_mime_type)
             else:
-                receipt = upload(root, args.job, final, compare, sha, meta, client)
+                receipt = upload(root, args.job, final, compare, sha, meta, client, visual_dedupe=args.visual_dedupe)
             print(json.dumps(receipt, ensure_ascii=False))
         return 0
     except Exception as error:

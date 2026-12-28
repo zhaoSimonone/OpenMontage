@@ -147,9 +147,93 @@ class ShelfTest(unittest.TestCase):
         same = [bytes([40]) * 4096]
         with patch.object(shelf, 'duration', return_value=10), patch.object(shelf, 'frames', return_value=same):
             with self.assertRaisesRegex(ValueError, 'near duplicate'):
-                shelf.upload(self.root, 'one', *shelf.validate(self.root, 'one'), client)
+                shelf.upload(self.root, 'one', *shelf.validate(self.root, 'one'), client, visual_dedupe=True)
         self.assertFalse(client.uploaded)
         self.assertFalse((self.batch / 'uploaded_assets.json').exists())
+
+    def test_default_upload_skips_visual_dedupe(self):
+        class Client:
+            def ensure_login(self): pass
+            def find_existing(self, hashes): return {}
+            def list_assets(self, **kwargs): raise AssertionError('default upload must not list candidates')
+            def download_url(self, asset_id): raise AssertionError('default upload must not download candidates')
+            def upload(self, path, meta): return {'id': 'remote'}
+            def get_asset(self, id):
+                return {'id': id, **self_meta, 'sha256': sha, 'sizeBytes': self_size}
+        self_meta, sha, self_size = dict(self.meta, name='261218-1-红色裙装'), shelf.digest(self.final), self.final.stat().st_size
+        with patch.object(shelf, 'duration', side_effect=AssertionError('default upload must not probe duration')):
+            receipt = shelf.upload(self.root, 'one', *shelf.validate(self.root, 'one'), Client())
+        self.assertEqual(receipt['id'], 'remote')
+        self.assertFalse((self.batch / 'shelf-frame-cache').exists())
+
+    def test_candidate_selection_caps_and_prioritizes(self):
+        assets = [
+            {'id': 'unrelated', 'characterName': '路人', 'durationSeconds': 20, 'contentType': 'video/mp4'},
+            {'id': 'missing', 'characterName': '路人', 'contentType': 'video/mp4'},
+            {'id': 'same-char', 'characterName': '角色', 'durationSeconds': 12, 'contentType': 'video/mp4'},
+            {'id': 'near', 'characterName': '路人', 'durationSeconds': 10.02, 'contentType': 'video/mp4'},
+            {'id': 'both', 'characterName': '角色', 'durationSeconds': 10.01, 'contentType': 'video/mp4'},
+            {'id': 'exact', 'characterName': '角色', 'durationSeconds': 10, 'contentType': 'video/mp4'},
+            {'id': 'image', 'characterName': '角色', 'durationSeconds': 10, 'contentType': 'image/jpeg'},
+            {'id': 'exact', 'characterName': '角色', 'durationSeconds': 10, 'contentType': 'video/mp4'},
+        ]
+        chosen = shelf.select_candidates(assets, self.meta, 10.0)
+        self.assertEqual([item['id'] for item in chosen], ['exact', 'both', 'near'])
+
+        class Client:
+            uploaded = False
+            def __init__(self): self.downloaded = []
+            def ensure_login(self): pass
+            def find_existing(self, hashes): return {}
+            def list_assets(self, **kwargs): return assets
+            def download_url(self, asset_id):
+                self.downloaded.append(asset_id)
+                return ('mock', None)
+            def download(self, url, dest): dest.write_bytes(b'mock')
+            def upload(self, path, meta):
+                self.uploaded = True
+                return {'id': 'remote'}
+            def get_asset(self, id):
+                return {'id': id, **self_meta, 'sha256': sha, 'sizeBytes': self_size}
+        client = Client()
+        self_meta, sha, self_size = dict(self.meta, name='261218-1-红色裙装'), shelf.digest(self.final), self.final.stat().st_size
+
+        def fake_frames(path):
+            return [bytes([10]) * 4096 if path == self.final else bytes([50]) * 4096]
+
+        with patch.object(shelf, 'duration', return_value=10), patch.object(shelf, 'frames', side_effect=fake_frames):
+            shelf.upload(self.root, 'one', *shelf.validate(self.root, 'one'), client, visual_dedupe=True)
+        self.assertTrue(client.uploaded)
+        self.assertEqual(client.downloaded, ['exact', 'both', 'near'])
+
+    def test_candidate_frames_are_cached_between_uploads(self):
+        candidate = {'id': 'cand', 'characterName': '角色', 'durationSeconds': 10, 'sha256': 'candhash', 'sizeBytes': 7, 'contentType': 'video/mp4'}
+
+        class Client:
+            def __init__(self):
+                self.downloads = 0
+                self.uploads = 0
+            def ensure_login(self): pass
+            def find_existing(self, hashes): return {}
+            def list_assets(self, **kwargs): return [candidate]
+            def download_url(self, asset_id): return ('mock', None)
+            def download(self, url, dest): self.downloads += 1; dest.write_bytes(b'mock')
+            def upload(self, path, meta): self.uploads += 1; return {'id': 'remote'}
+            def get_asset(self, id):
+                return {'id': id, **self_meta, 'sha256': sha, 'sizeBytes': self_size}
+        client = Client()
+        self_meta, sha, self_size = dict(self.meta, name='261218-1-红色裙装'), shelf.digest(self.final), self.final.stat().st_size
+
+        def fake_frames(path):
+            return [bytes([10]) * 4096 if path == self.final else bytes([50]) * 4096]
+
+        args = shelf.validate(self.root, 'one')
+        with patch.object(shelf, 'duration', return_value=10), patch.object(shelf, 'frames', side_effect=fake_frames):
+            shelf.upload(self.root, 'one', *args, client, visual_dedupe=True)
+            shelf.upload(self.root, 'one', *args, client, visual_dedupe=True)
+        self.assertEqual(client.downloads, 1)
+        self.assertEqual(client.uploads, 2)
+        self.assertTrue(list((self.batch / 'shelf-frame-cache').glob('cand-*.bin')))
 
     def test_mad_and_remote_readback(self):
         a = [bytes([10]) * 4096, bytes([20]) * 4096]
