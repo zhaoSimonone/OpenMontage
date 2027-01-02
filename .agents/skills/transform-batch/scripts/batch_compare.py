@@ -97,23 +97,24 @@ def main() -> int:
           f"[l][r]hstack=inputs=2,settb={timebase},setpts=N,{counter}[v]")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
-        video = str(Path(tmp) / "video.mp4")
-        for cmd in (
-            [FFMPEG, "-v", "error", "-reinit_filter", "0", "-i", args.base,
-             "-reinit_filter", "0", "-i", args.final, "-filter_complex", fc,
-             "-map", "[v]", "-an", "-r", fps, "-fps_mode", "cfr",
-             "-enc_time_base", str(timebase), "-frames:v", str(N),
-             "-c:v", "libx264", "-preset", args.preset, "-crf", str(args.crf),
-             "-pix_fmt", "yuv420p", video],
-            [FFMPEG, "-v", "error", "-n", "-copyts", "-itsoffset", str(start),
-             "-i", video, "-i", audio_src, "-map", "0:v", "-map", "1:a:0?",
-             "-c", "copy", "-movflags", "+faststart", str(out)],
-        ):
-            p = subprocess.run(cmd, capture_output=True, text=True, env=env_with_ffmpeg())
-            if p.returncode:
-                print(p.stderr[-3000:], file=sys.stderr)
-                return p.returncode
+    # 受管环境的批量删除闸门会拦截 TemporaryDirectory 清理；改为固定工作子目录，不自动删除。
+    tmp = Path(tempfile.mkdtemp(prefix="compare_work_", dir=out.parent))
+    video = str(tmp / "video.mp4")
+    for cmd in (
+        [FFMPEG, "-v", "error", "-reinit_filter", "0", "-i", args.base,
+         "-reinit_filter", "0", "-i", args.final, "-filter_complex", fc,
+         "-map", "[v]", "-an", "-r", fps, "-fps_mode", "cfr",
+         "-enc_time_base", str(timebase), "-frames:v", str(N),
+         "-c:v", "libx264", "-preset", args.preset, "-crf", str(args.crf),
+         "-pix_fmt", "yuv420p", video],
+        [FFMPEG, "-v", "error", "-n", "-copyts", "-itsoffset", str(start),
+         "-i", video, "-i", audio_src, "-map", "0:v", "-map", "1:a:0?",
+         "-c", "copy", "-movflags", "+faststart", str(out)],
+    ):
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env_with_ffmpeg())
+        if p.returncode:
+            print(p.stderr[-3000:], file=sys.stderr)
+            return p.returncode
     ov = probe(str(out), count_frames=True).get("video") or {}
     if (ov.get("frames") != N or abs(ov["fps"] - ref["fps"]) >= .01
             or abs(ov["start_time"] - start) >= .005

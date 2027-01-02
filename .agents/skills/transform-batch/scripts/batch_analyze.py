@@ -253,10 +253,8 @@ def analyze_video(path: str, qa_dir: Path, label: str, full_ext: str = "jpg") ->
         qa.append(str(sheet(imgs, qa_dir / f"{label}_cand{rank}_f{c['C_candidate']}.jpg", cols=6)))
     full = grab_frames(path, [0, n // 2, n - 1], qa_dir, f"{label}_full", full_ext=full_ext)
     qa += [str(p) for p in full]
-    for p in (qa_dir / "tmp").glob("*"):
-        p.unlink()
-    if (qa_dir / "tmp").exists():
-        (qa_dir / "tmp").rmdir()
+    # 不删除 qa/tmp 临时图：宿主安全删除保护对单轮批量 unlink 有阈值限制，
+    # 且这些缩略图是分析证据，保留在 qa/tmp 不影响下游（按前缀区分）。
 
     return {
         "path": path,

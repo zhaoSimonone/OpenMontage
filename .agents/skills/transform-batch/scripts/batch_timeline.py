@@ -211,7 +211,9 @@ def render(job, out):
                       spec.get("preset", "slow"))
         with enc:
             for pos, path, indices in spans:
-                with closing(decoder(path, width, height, None, indices[0], scale_flags)) as frames:
+                with closing(decoder(path, width, height, None, indices[0], scale_flags,
+                                     spec.get("scale_mode", "cover"),
+                                     spec.get("custom_filter"))) as frames:
                     current = indices[0] - 1
                     for target in indices:
                         while current < target:
@@ -226,7 +228,7 @@ def render(job, out):
                 raise RuntimeError(error[-800:])
         subprocess.run([FFMPEG, "-v", "error", "-n", "-copyts", "-itsoffset",
                         str(v["start_time"]), "-i", str(video), "-i", base,
-                        "-map", "0:v", "-map", "1:a:0", "-c", "copy",
+                        "-map", "0:v", "-map", "1:a:0?", "-c", "copy",
                         "-movflags", "+faststart", str(out)], check=True, env=env_with_ffmpeg())
 
 

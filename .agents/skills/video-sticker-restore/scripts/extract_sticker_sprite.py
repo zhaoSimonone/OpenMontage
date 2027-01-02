@@ -38,8 +38,10 @@ def decode(ffmpeg, path, x, y, w, h, n, scale=1):
         # ffmpeg 7 的表达式解析器不接受 `iw//4` 这种写法，用普通除法（内部截断）
         vf += f",scale=iw/{scale}:ih/{scale}"
     vf += ",format=rgb24"
-    raw = run([ffmpeg, "-v", "error", "-i", path, "-vf", vf, "-frames:v", str(n),
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    # 源视频 start_time != 0 时（1219 批次为 0.1s），默认 CFR 输出会补首帧/丢帧造成
+    # 解码帧号错位；按解码帧号逐帧取用必须 passthrough（同 transform-batch 硬规则 4）。
+    raw = run([ffmpeg, "-v", "error", "-i", path, "-vf", vf, "-fps_mode", "passthrough",
+               "-frames:v", str(n), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
     if scale != 1:
         w, h = w // scale, h // scale
     k = len(raw) // (w * h * 3)

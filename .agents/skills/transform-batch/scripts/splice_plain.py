@@ -45,14 +45,26 @@ from om_batch_common import FFMPEG, audio_md5, env_with_ffmpeg, probe  # noqa: E
 FRAME_BYTES_PER_PLANE = None
 
 
-def decoder(path: str, w: int, h: int, fps: float, start: int, flags: str = "bicubic"):
+def decoder(path: str, w: int, h: int, fps: float, start: int, flags: str = "bicubic",
+            scale_mode: str = "cover", custom_filter: str | None = None):
     """流式产出 yuv420p 帧（bytes: Y + U + V）。从 start 帧开始（select 按解码帧号）。
 
     flags 默认 bicubic（既有行为）；需要更高质量的放大时由调用方传 lanczos。
+    scale_mode: cover（等比放大＋中心裁切，默认）| pad（等比缩放＋黑边补齐，用于原片本身带上下黑边且画幅更长的任务）。
     """
-    vf = (f"select='gte(n\\,{start})',"
-          f"scale={w}:{h}:force_original_aspect_ratio=increase:out_color_matrix=bt709:"
-          f"out_range=tv:flags={flags},crop={w}:{h},setsar=1")
+    if scale_mode == "custom":
+        if not custom_filter:
+            raise ValueError("scale_mode=custom 需要 custom_filter")
+        geom = custom_filter
+    elif scale_mode == "pad":
+        geom = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:out_color_matrix=bt709:"
+                f"out_range=tv:flags={flags},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black")
+    elif scale_mode == "cover":
+        geom = (f"scale={w}:{h}:force_original_aspect_ratio=increase:out_color_matrix=bt709:"
+                f"out_range=tv:flags={flags},crop={w}:{h}")
+    else:
+        raise ValueError(f"未知 scale_mode: {scale_mode}")
+    vf = f"select='gte(n\\,{start})',{geom},setsar=1"
     cmd = [
         FFMPEG, "-v", "error", "-i", path, "-vf", vf, "-fps_mode", "passthrough",
         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
@@ -302,7 +314,7 @@ def main() -> int:
     mux = [FFMPEG, "-v", "error", "-y"]
     if start_time:
         mux += ["-itsoffset", f"{start_time}"]
-    mux += ["-i", str(tmp_video), "-i", args.base, "-map", "0:v", "-map", "1:a"]
+    mux += ["-i", str(tmp_video), "-i", args.base, "-map", "0:v", "-map", "1:a?"]
     if args.audio_offset is not None:
         # 音轨重定时：从基准音频的 audio_offset 秒起取（按音频流自身时间轴）。
         # 采样级裁切无法用 -c:a copy 做到，所以音频重编码一次；视频仍是 copy，
@@ -368,8 +380,9 @@ def main() -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    audio_ok = (md5_base is None and md5_out is None) or report["audio_md5_equal"]
     ok = (report["frames_out"] == frames_expected
-          and (report["audio_md5_equal"] or args.audio_offset is not None))
+          and (audio_ok or args.audio_offset is not None))
     return 0 if ok else 5
 
 

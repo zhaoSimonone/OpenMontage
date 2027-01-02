@@ -50,7 +50,9 @@ def decode_errors(path: str) -> str:
 
 
 def av_gap(info):
-    a, v = info["audio"], info["video"]
+    a, v = info.get("audio"), info.get("video")
+    if not a or not v:
+        return 0.0
     return a["start_time"] + a["duration"] - v["start_time"] - v["duration"]
 
 
@@ -122,12 +124,16 @@ def review_job(root: Path, job: dict) -> dict:
               abs((fv.get("start_time") or 0) - (bv.get("start_time") or 0)) < 0.005,
               f"成片 {fv.get('start_time')} / 基准 {bv.get('start_time')}")
 
-    if not bv or not fv or not fa:
-        raise ValueError("缺少原片、画面或音轨")
+    if not bv or not fv:
+        raise ValueError("缺少原片或成片画面")
+    if fa and not base.get("audio"):
+        raise ValueError("原片无音轨但成片新增了音轨")
     check("输入与渲染计划未变", fingerprint_ok(job, jdir), "核对计划及源文件哈希")
     audio_offset = spec.get("audio_offset")
     mf = audio_md5(final)
-    if audio_offset is None:
+    if not fa and not base.get("audio"):
+        check("原片无音轨且成片无音轨", mf is None, "基准与成片均无音轨，与原片保持一致")
+    elif audio_offset is None:
         reference = spec.get("audio_reference") or base_path
         mb = audio_md5(reference)
         check("音轨解码 MD5", bool(mb and mb == mf), f"基准 {mb} / 成片 {mf}")
@@ -197,9 +203,7 @@ def review_job(root: Path, job: dict) -> dict:
                 imgs.append((i, im))
         card = sheet(imgs, jdir / "qa" / "review_card.jpg", cols=6)
         res["review_card"] = str(card)
-        # 临时帧目录用 rmtree 整体清掉。原来的「逐个 unlink + rmdir」在受管环境里会被删除闸门
-        # 拦下（rmdir 对目录返回 EISDIR），清理失败不该让已经算完的验收结果写不出来。
-        shutil.rmtree(jdir / "qa" / "tmp", ignore_errors=True)
+        # 保留 qa/tmp 缩略帧作为复核证据：受管环境的批量删除闸门会拦截大批量 unlink/rmtree。
 
     # 身份泄漏 / 黑条 / 贴图等需要人眼或专项脚本的项，这里只标注未覆盖
     res["notes"].append("身份泄漏帧数、黑条残余、贴图稳定性未在本脚本内判定：需看验收卡与专项 verify 脚本输出")
