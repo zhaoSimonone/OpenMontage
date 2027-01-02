@@ -73,6 +73,19 @@ def deliver(root, job, expected, notes, *, cut_notes=None):
     job["delivered"] = [str(dest) for _, dest, _ in pairs]
     save_job(root, job)
     write_queue(root)
+    try:
+        from helm_register import register_artifact
+        delivered_main = job["delivered"][0]
+        reg = register_artifact(
+            delivered_main, task_id=job["job_id"], project=str(root),
+            external={"batch_root": str(root), "job_id": job["job_id"], "delivery": Path(delivered_main).name},
+            note="transform-batch delivered",
+        )
+        if reg and reg.get("artifact"):
+            job["helm_artifact"] = {"id": reg["artifact"].get("id"), "version": reg["artifact"].get("current_version"), "channel": "deliver"}
+            save_job(root, job)
+    except Exception:
+        pass
     return job["delivered"]
 
 

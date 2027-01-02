@@ -462,6 +462,20 @@ def main(argv=None):
             else:
                 receipt = upload(root, args.job, final, compare, sha, meta, client, visual_dedupe=args.visual_dedupe)
             print(json.dumps(receipt, ensure_ascii=False))
+            try:
+                from helm_register import register_artifact
+                register_artifact(
+                    final, task_id=args.job, project=str(root),
+                    external={
+                        "aigc_asset_id": receipt.get("id"),
+                        "aigc_asset_name": receipt.get("name"),
+                        "batch_root": str(root),
+                        "job_id": args.job,
+                    },
+                    note=("replaced" if args.replace else "uploaded"),
+                )
+            except Exception:
+                pass
         return 0
     except Exception as error:
         print(f'已停止：{error}', file=sys.stderr)
